@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
 import { isSupabaseAdminConfigured } from './supabase-admin.ts';
 import {
@@ -37,8 +38,23 @@ import {
   listAdminSubmissions,
   purgeAdminSubmissionVideo,
   resolveLocalSubmissionFile,
+  resolveLocalSubmissionFileMeta,
   updateAdminSubmissionReview,
 } from './submissions.ts';
+import {
+  addPublicComment,
+  deletePublicCommentAdmin,
+  enforcePublicEngagementRateLimit,
+  getAdminVideoEngagementDetails,
+  getPublicCandidateVideoByCode,
+  isPublicVideoHttpError,
+  listPublicCandidateVideos,
+  recordPublicHeart,
+  recordPublicReaction,
+  resolvePublicVisitorIdentity,
+  setAdminSubmissionPublication,
+  unpublishCandidateByRegistrationId,
+} from './public-videos.ts';
 import type {
   CandidateAdmissionDecision,
   CompetitionPhaseId,
@@ -739,6 +755,164 @@ export function registerApiRoutes(app: express.Express) {
     }
   });
 
+  // Public API: Candidate Video Showcase, Short Link Resolution & Engagement
+  app.get('/api/public/videos', async (req, res) => {
+    try {
+      const identity = resolvePublicVisitorIdentity(req, res);
+      const phaseId = typeof req.query.phaseId === 'string' ? req.query.phaseId : undefined;
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const rawSort = typeof req.query.sort === 'string' ? req.query.sort : 'recent';
+      const sort =
+        rawSort === 'hearts' || rawSort === 'reactions' ? rawSort : 'recent';
+      const result = await listPublicCandidateVideos(identity, { phaseId, q, sort });
+      res.json(result);
+    } catch (error) {
+      if (isPublicVideoHttpError(error)) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Impossible de charger les vidéos publiées.' });
+    }
+  });
+
+  app.get('/api/public/video-file', async (req, res) => {
+    try {
+      const token = typeof req.query.token === 'string' ? req.query.token : '';
+      const meta = await resolveLocalSubmissionFileMeta(token, [
+        'public-video-stream',
+        'local-download',
+      ]);
+      const totalSize = meta.sizeBytes;
+      const rangeHeader = req.headers.range;
+
+      res.setHeader('Content-Type', meta.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+
+      if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+        const [rawStart, rawEnd] = rangeHeader
+          .trim()
+          .replace(/^bytes=/i, '')
+          .split('-');
+        const start = rawStart ? parseInt(rawStart, 10) : 0;
+        const end = rawEnd ? Math.min(parseInt(rawEnd, 10), totalSize - 1) : totalSize - 1;
+
+        if (
+          Number.isNaN(start) ||
+          Number.isNaN(end) ||
+          start < 0 ||
+          start >= totalSize ||
+          start > end
+        ) {
+          res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+          return;
+        }
+
+        const chunkSize = end - start + 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+        res.setHeader('Content-Length', String(chunkSize));
+        fs.createReadStream(meta.diskPath, { start, end }).pipe(res);
+        return;
+      }
+
+      res.setHeader('Content-Length', String(totalSize));
+      fs.createReadStream(meta.diskPath).pipe(res);
+    } catch (error) {
+      if (isSubmissionHttpError(error)) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Impossible de lire cette vidéo.' });
+    }
+  });
+
+  app.get('/api/public/videos/:code', async (req, res) => {
+    try {
+      const identity = resolvePublicVisitorIdentity(req, res);
+      const item = await getPublicCandidateVideoByCode(String(req.params.code), identity);
+      res.json({ item });
+    } catch (error) {
+      if (isPublicVideoHttpError(error)) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({ error: 'Impossible de charger cette prestation vidéo.' });
+    }
+  });
+
+  app.post('/api/public/videos/:registrationId/heart', async (req, res) => {
+    try {
+      enforcePublicEngagementRateLimit(extractClientIp(req), 'vote');
+      const identity = resolvePublicVisitorIdentity(req, res);
+      const result = await recordPublicHeart(
+        String(req.params.registrationId),
+        identity,
+      );
+      res.json(result);
+    } catch (error) {
+      if (isPublicVideoHttpError(error)) {
+        res.status(error.statusCode).json({
+          error: error.message,
+          alreadyVoted: Boolean(error.alreadyVoted),
+        });
+        return;
+      }
+      res.status(500).json({ error: 'Impossible d’enregistrer votre cœur pour le moment.' });
+    }
+  });
+
+  app.post('/api/public/videos/:registrationId/react', async (req, res) => {
+    try {
+      enforcePublicEngagementRateLimit(extractClientIp(req), 'vote');
+      const identity = resolvePublicVisitorIdentity(req, res);
+      const reaction =
+        typeof (req.body as { reaction?: unknown })?.reaction === 'string'
+          ? (req.body as { reaction: string }).reaction
+          : '';
+      const result = await recordPublicReaction(
+        String(req.params.registrationId),
+        reaction,
+        identity,
+      );
+      res.json(result);
+    } catch (error) {
+      if (isPublicVideoHttpError(error)) {
+        res.status(error.statusCode).json({
+          error: error.message,
+          alreadyVoted: Boolean(error.alreadyVoted),
+        });
+        return;
+      }
+      res.status(500).json({
+        error: 'Impossible d’enregistrer votre réaction pour le moment.',
+      });
+    }
+  });
+
+  app.post('/api/public/videos/:registrationId/comment', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { authorName?: string; message?: string };
+      const result = await addPublicComment(
+        String(req.params.registrationId),
+        {
+          authorName: typeof body.authorName === 'string' ? body.authorName : '',
+          message: typeof body.message === 'string' ? body.message : '',
+        },
+        extractClientIp(req),
+      );
+      res.status(201).json(result);
+    } catch (error) {
+      if (isPublicVideoHttpError(error)) {
+        res.status(error.statusCode).json({ error: error.message });
+        return;
+      }
+      res.status(500).json({
+        error: 'Impossible de publier votre encouragement pour le moment.',
+      });
+    }
+  });
+
   // Organizer CMS Auth (access code)
   app.post('/api/admin/auth', (req, res) => {
     const configuredCodes = getOrganizerCodes();
@@ -951,6 +1125,65 @@ export function registerApiRoutes(app: express.Express) {
         }
         res.status(500).json({
           error: 'Impossible de supprimer ce fichier vidéo pour le moment.',
+        });
+      }
+    },
+  );
+
+  // Organizer CMS: Publish or Unpublish Candidate Videos to Public Showcase & Moderate Comments
+  app.patch(
+    '/api/admin/public-videos/:submissionId',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const published = Boolean((req.body as { published?: unknown })?.published);
+        const entry = await setAdminSubmissionPublication({
+          submissionId: String(req.params.submissionId),
+          published,
+        });
+        res.json({ ok: true, entry });
+      } catch (error) {
+        if (isPublicVideoHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: 'Impossible de modifier la mise en ligne de ces vidéos.',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/public-videos/:registrationId/engagement',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const details = await getAdminVideoEngagementDetails(
+          String(req.params.registrationId),
+        );
+        res.json(details);
+      } catch {
+        res.status(500).json({
+          error: 'Impossible de charger les encouragements de ce candidat.',
+        });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/admin/public-videos/:registrationId/comments/:commentId',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const result = await deletePublicCommentAdmin(
+          String(req.params.registrationId),
+          String(req.params.commentId),
+        );
+        res.json({ ok: true, ...result });
+      } catch {
+        res.status(500).json({
+          error: 'Impossible de supprimer ce commentaire.',
         });
       }
     },
@@ -1357,6 +1590,10 @@ export function registerApiRoutes(app: express.Express) {
         if (!progression) {
           res.status(404).json({ error: 'Candidat inscrit introuvable.' });
           return;
+        }
+
+        if (decision === 'eliminated') {
+          await unpublishCandidateByRegistrationId(registrationId).catch(() => {});
         }
 
         res.json({ ok: true, progression });

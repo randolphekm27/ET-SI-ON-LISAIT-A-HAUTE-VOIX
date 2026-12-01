@@ -65,10 +65,10 @@ export function Footer() {
                 </li>
                 <li>
                   <a
-                    href="/#comprendre-phase"
+                    href="/#videos-candidats"
                     className="editorial-underline hover:text-ucaep-paper transition-colors"
                   >
-                    Comprendre les épreuves
+                    Vidéos des candidats
                   </a>
                 </li>
                 <li>
@@ -112,6 +112,14 @@ export function Footer() {
                     className="editorial-underline hover:text-ucaep-paper transition-colors"
                   >
                     Le parcours
+                  </Link>
+                </li>
+                <li>
+                  <Link
+                    to="/videos"
+                    className="editorial-underline hover:text-ucaep-paper transition-colors"
+                  >
+                    Vidéos des candidats
                   </Link>
                 </li>
                 <li>

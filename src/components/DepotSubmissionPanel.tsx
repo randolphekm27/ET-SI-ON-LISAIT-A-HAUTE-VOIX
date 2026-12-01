@@ -16,8 +16,10 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Heart,
   Lock,
   RefreshCw,
+  Share2,
   Upload,
   Video,
   X,
@@ -48,6 +50,7 @@ import {
 } from '../lib/supabase';
 import type {
   CandidateProgressionRecord,
+  CandidatePublicGalleryInfo,
   CandidateSubmissionSummary,
   PublicVideoSlotSummary,
   SubmissionPublicPhaseStatus,
@@ -64,6 +67,7 @@ interface StatusResponse {
   };
   progression: CandidateProgressionRecord;
   accessRevoked: boolean;
+  publicGallery?: CandidatePublicGalleryInfo | null;
   phases: SubmissionPublicPhaseStatus[];
 }
 
@@ -149,6 +153,7 @@ export function DepotSubmissionPanel({
   const [sessionData, setSessionData] = useState<StatusResponse | null>(null);
   const [selectedPhaseId, setSelectedPhaseId] = useState(lockedPhaseId || '');
   const [copiedRef, setCopiedRef] = useState(false);
+  const [copiedShortLink, setCopiedShortLink] = useState(false);
 
   // Dual-Text submission state (Texte 1 & Texte 2)
   const [text1Draft, setText1Draft] = useState('');
@@ -1421,6 +1426,97 @@ export function DepotSubmissionPanel({
                 progression={sessionData.progression}
                 phases={sessionData.phases}
               />
+            )}
+
+            {/* LIEN COURT PUBLIC À PARTAGER LORSQUE LES VIDÉOS SONT EN LIGNE */}
+            {!accessRevoked && sessionData.publicGallery?.published && (
+              <div className="p-5 sm:p-6 bg-ucaep-paper border border-ucaep-gold/55 rounded-[2px] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
+                    Vos deux vidéos sont en ligne
+                  </p>
+                  <h4 className="font-serif text-xl sm:text-2xl font-semibold text-ucaep-brown">
+                    Partagez votre lien court pour recevoir des encouragements
+                  </h4>
+                  <p className="text-xs sm:text-sm text-ucaep-ink/80 tabular-nums">
+                    Lien direct :{' '}
+                    <span className="font-mono font-semibold text-ucaep-brown break-all">
+                      {typeof window !== 'undefined'
+                        ? `${window.location.origin}${sessionData.publicGallery.shortPath}`
+                        : sessionData.publicGallery.shortPath}
+                    </span>
+                    {' · '}
+                    <span className="inline-flex items-center gap-1 font-semibold text-ucaep-brown">
+                      <Heart className="w-3.5 h-3.5 text-red-700" aria-hidden="true" />
+                      <span>
+                        {sessionData.publicGallery.heartsCount} cœur
+                        {sessionData.publicGallery.heartsCount > 1 ? 's' : ''}
+                      </span>
+                    </span>
+                    {' · '}
+                    <span>
+                      {sessionData.publicGallery.reactions.bravo +
+                        sessionData.publicGallery.reactions.eloquent +
+                        sessionData.publicGallery.reactions.inspirant +
+                        sessionData.publicGallery.reactions.coup_de_coeur}{' '}
+                      réaction(s)
+                    </span>
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fullUrl = `${window.location.origin}${sessionData.publicGallery!.shortPath}`;
+                      if (navigator.clipboard) {
+                        navigator.clipboard.writeText(fullUrl).catch(() => {});
+                        setCopiedShortLink(true);
+                        setTimeout(() => setCopiedShortLink(false), 2200);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-[2px] bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {copiedShortLink ? (
+                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {copiedShortLink ? 'Lien copié !' : 'Copier mon lien court'}
+                    </span>
+                  </button>
+
+                  {typeof navigator !== 'undefined' &&
+                    typeof navigator.share === 'function' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const fullUrl = `${window.location.origin}${sessionData.publicGallery!.shortPath}`;
+                          navigator
+                            .share({
+                              title: `${sessionData.candidate.firstName} ${sessionData.candidate.lastName} — UCAEP`,
+                              text: `Soutenez ma prestation avec un cœur sur le concours de lecture UCAEP !`,
+                              url: fullUrl,
+                            })
+                            .catch(() => {});
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-[2px] border border-ucaep-brown/25 bg-white text-ucaep-brown hover:border-ucaep-gold transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Partager</span>
+                      </button>
+                    )}
+
+                  <Link
+                    to={sessionData.publicGallery.shortPath}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-[2px] bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <span>Voir mes 2 vidéos</span>
+                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
             )}
 
             {!accessRevoked && selectedPhase && (

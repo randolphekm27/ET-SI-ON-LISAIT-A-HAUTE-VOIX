@@ -11,9 +11,9 @@ import type { CompetitionPhase } from '../types/competition';
 const MULTI_PAGE_NAV_ITEMS = [
   { to: '/concours', label: 'Le concours', num: '01' },
   { to: '/parcours', label: 'Le parcours', num: '02' },
-  { to: '/annonces', label: 'Annonces', num: '03' },
-  { to: '/actualites', label: 'Actualités', num: '04' },
-  { to: '/faq', label: 'FAQ', num: '05' },
+  { to: '/videos', label: 'Vidéos', num: '03' },
+  { to: '/annonces', label: 'Annonces', num: '04' },
+  { to: '/actualites', label: 'Actualités', num: '05' },
 ];
 
 export function UcaepMark({ light = false }: { light?: boolean }) {
@@ -55,11 +55,13 @@ export function Header() {
     location.pathname === '/' ||
     (isSinglePageMode &&
       ![
+        '/videos',
         '/depot',
         '/gestion',
         '/mentions-legales',
         '/politique-de-confidentialite',
-      ].includes(location.pathname));
+      ].includes(location.pathname) &&
+      !location.pathname.startsWith('/v/'));
 
   useEffect(() => {
     setMobileOpen(false);
@@ -112,7 +114,7 @@ export function Header() {
 
   const singlePageNavItems = [
     { id: 'phase-apercu', label: 'La phase', num: '01' },
-    { id: 'comprendre-phase', label: 'Comprendre', num: '02' },
+    { id: 'videos-candidats', label: 'Vidéos', num: '02' },
     { id: 'consignes', label: 'Consignes', num: '03' },
     {
       id: 'depot-production',

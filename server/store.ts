@@ -34,10 +34,12 @@ import {
   normalizeContactStatusFromDb,
   parseSiteDisplayValue,
   readCandidateProgressionsViaSupabaseRest,
+  readSiteSettingViaSupabaseRest,
   readStoreViaSupabaseRest,
   saveCandidateProgressionsViaSupabaseRest,
   saveContactViaSupabaseRest,
   saveRegistrationViaSupabaseRest,
+  saveSiteSettingViaSupabaseRest,
   shouldUseSupabaseRestFallback,
   TREATED_DB_STATUSES,
   UNREAD_DB_STATUSES,
@@ -51,6 +53,7 @@ import {
 import type {
   Announcement,
   CandidateAdmissionDecision,
+  CandidateEngagementRecord,
   CandidateProgressionRecord,
   CompetitionPhase,
   CompetitionPhaseId,
@@ -62,6 +65,7 @@ import type {
   PublicAnnouncement,
   PublicNewsArticle,
   PublicationStatus,
+  PublishedCandidateVideoEntry,
   RegistrationPayload,
   RegistrationRecord,
   SiteDisplayConfig,
@@ -99,6 +103,8 @@ interface StoreData {
   contacts: ContactMessageRecord[];
   submissions?: LocalSubmissionRecord[];
   candidateProgressions?: Record<string, CandidateProgressionRecord>;
+  publishedVideos?: Record<string, PublishedCandidateVideoEntry>;
+  videoEngagement?: Record<string, CandidateEngagementRecord>;
   settings: {
     googleAppsScriptUrl: string;
     googleFormActionUrl: string;
@@ -2517,6 +2523,144 @@ export async function updateCandidateProgressionRecord(
   return entry;
 }
 
+export type SiteSettingStoreKey = 'publishedVideos' | 'videoEngagement';
+
+const siteSettingLocks = new Map<string, Promise<unknown>>();
+
+export function withSiteSettingWriteLock<T>(
+  key: SiteSettingStoreKey,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = siteSettingLocks.get(key) || Promise.resolve();
+  const next = prev.then(() => fn());
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  siteSettingLocks.set(key, tail);
+  return next;
+}
+
+function getLocalSettingSlice(store: StoreData, key: SiteSettingStoreKey): unknown {
+  return key === 'publishedVideos' ? store.publishedVideos : store.videoEngagement;
+}
+
+function setLocalSettingSlice(
+  store: StoreData,
+  key: SiteSettingStoreKey,
+  value: unknown,
+): void {
+  if (key === 'publishedVideos') {
+    store.publishedVideos = value as Record<string, PublishedCandidateVideoEntry>;
+  } else {
+    store.videoEngagement = value as Record<string, CandidateEngagementRecord>;
+  }
+}
+
+export async function readSiteSettingValue<T>(
+  key: SiteSettingStoreKey,
+  fallback: T,
+): Promise<T> {
+  if (
+    shouldUseSupabaseRestFallback() ||
+    (!isCloudSqlConfigured() && isSupabaseAdminConfigured())
+  ) {
+    const val = await readSiteSettingViaSupabaseRest(key);
+    return val !== null && val !== undefined ? (val as T) : fallback;
+  }
+
+  if (!isCloudSqlConfigured()) {
+    const store = await readJsonStore();
+    const val = getLocalSettingSlice(store, key);
+    return val !== null && val !== undefined ? (val as T) : fallback;
+  }
+
+  try {
+    await ensureDbSeeded();
+    const rows = await db
+      .select({ value: appSettingsTable.value })
+      .from(appSettingsTable)
+      .where(eq(appSettingsTable.key, key))
+      .limit(1);
+    const val = rows[0]?.value;
+    return val !== null && val !== undefined ? (val as T) : fallback;
+  } catch (error) {
+    if (isPgFallbackEligibleError(error) && isSupabaseAdminConfigured()) {
+      markPreferSupabaseRest();
+      const val = await readSiteSettingViaSupabaseRest(key);
+      return val !== null && val !== undefined ? (val as T) : fallback;
+    }
+    const store = await readJsonStore();
+    const val = getLocalSettingSlice(store, key);
+    return val !== null && val !== undefined ? (val as T) : fallback;
+  }
+}
+
+export async function persistSiteSettingValue<T>(
+  key: SiteSettingStoreKey,
+  value: T,
+): Promise<T> {
+  if (
+    shouldUseSupabaseRestFallback() ||
+    (!isCloudSqlConfigured() && isSupabaseAdminConfigured())
+  ) {
+    await saveSiteSettingViaSupabaseRest(key, value);
+    if (cachedStore) {
+      setLocalSettingSlice(cachedStore, key, value);
+    }
+    withJsonStoreLock((store) => {
+      setLocalSettingSlice(store, key, value);
+    }).catch(() => {});
+    return value;
+  }
+
+  if (!isCloudSqlConfigured()) {
+    return withJsonStoreLock((store) => {
+      setLocalSettingSlice(store, key, value);
+      if (cachedStore) {
+        setLocalSettingSlice(cachedStore, key, value);
+      }
+      return value;
+    });
+  }
+
+  try {
+    await ensureDbSeeded();
+    await db
+      .insert(appSettingsTable)
+      .values({
+        key,
+        value: value as unknown as Record<string, unknown>,
+      })
+      .onConflictDoUpdate({
+        target: appSettingsTable.key,
+        set: {
+          value: value as unknown as Record<string, unknown>,
+          updatedAt: new Date(),
+        },
+      });
+    if (cachedStore) {
+      setLocalSettingSlice(cachedStore, key, value);
+    }
+    withJsonStoreLock((store) => {
+      setLocalSettingSlice(store, key, value);
+    }).catch(() => {});
+    return value;
+  } catch (error) {
+    if (isPgFallbackEligibleError(error) && isSupabaseAdminConfigured()) {
+      markPreferSupabaseRest();
+      await saveSiteSettingViaSupabaseRest(key, value);
+      if (cachedStore) {
+        setLocalSettingSlice(cachedStore, key, value);
+      }
+      return value;
+    }
+    throw new Error(`Impossible d’enregistrer les données (${key}).`, {
+      cause: error,
+    });
+  }
+}
+
 export async function deleteRegistrationRecord(
   registrationId: string,
 ): Promise<boolean> {
@@ -2535,6 +2679,12 @@ export async function deleteRegistrationRecord(
         store.submissions = store.submissions.filter(
           (s) => s.registrationId !== registrationId,
         );
+      }
+      if (store.publishedVideos) {
+        delete store.publishedVideos[registrationId];
+      }
+      if (store.videoEngagement) {
+        delete store.videoEngagement[registrationId];
       }
       return store.registrations.length < before;
     });
@@ -2565,12 +2715,41 @@ export async function deleteRegistrationRecord(
       delete nextMap[registrationId];
       await persistCandidateProgressionsMap(nextMap).catch(() => {});
     }
+    await withSiteSettingWriteLock('publishedVideos', async () => {
+      const pubMap = await readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+        'publishedVideos',
+        {},
+      ).catch(() => ({}) as Record<string, PublishedCandidateVideoEntry>);
+      if (pubMap[registrationId]) {
+        const nextPub = { ...pubMap };
+        delete nextPub[registrationId];
+        await persistSiteSettingValue('publishedVideos', nextPub).catch(() => {});
+      }
+    }).catch(() => {});
+    await withSiteSettingWriteLock('videoEngagement', async () => {
+      const engMap = await readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+        'videoEngagement',
+        {},
+      ).catch(() => ({}) as Record<string, CandidateEngagementRecord>);
+      if (engMap[registrationId]) {
+        const nextEng = { ...engMap };
+        delete nextEng[registrationId];
+        await persistSiteSettingValue('videoEngagement', nextEng).catch(() => {});
+      }
+    }).catch(() => {});
+
     if (cachedStore) {
       cachedStore.registrations = cachedStore.registrations.filter(
         (r) => r.id !== registrationId,
       );
       if (cachedStore.candidateProgressions) {
         delete cachedStore.candidateProgressions[registrationId];
+      }
+      if (cachedStore.publishedVideos) {
+        delete cachedStore.publishedVideos[registrationId];
+      }
+      if (cachedStore.videoEngagement) {
+        delete cachedStore.videoEngagement[registrationId];
       }
     }
     withJsonStoreLock((store) => {
@@ -2582,6 +2761,12 @@ export async function deleteRegistrationRecord(
       }
       if (store.candidateProgressions) {
         delete store.candidateProgressions[registrationId];
+      }
+      if (store.publishedVideos) {
+        delete store.publishedVideos[registrationId];
+      }
+      if (store.videoEngagement) {
+        delete store.videoEngagement[registrationId];
       }
     }).catch(() => {});
   }

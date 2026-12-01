@@ -15,9 +15,13 @@ export function Layout({ children }: { children: ReactNode }) {
   const isFullBleedHero =
     pathname === '/' ||
     (isSinglePageMode &&
-      !['/gestion', '/mentions-legales', '/politique-de-confidentialite'].includes(
-        pathname,
-      ));
+      ![
+        '/videos',
+        '/gestion',
+        '/mentions-legales',
+        '/politique-de-confidentialite',
+      ].includes(pathname) &&
+      !pathname.startsWith('/v/'));
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'auto' });

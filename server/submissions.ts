@@ -25,6 +25,7 @@ import {
   getCandidateProgressionForRegistration,
   getLocalDataDir,
   readJsonStore,
+  readSiteSettingValue,
   withJsonStoreLock,
   type LocalSubmissionRecord,
 } from './store.ts';
@@ -57,8 +58,12 @@ import type {
   AdminSubmissionAccess,
   AdminSubmissionItem,
   AdminVideoSlotAccess,
+  CandidateEngagementRecord,
   CandidateProgressionRecord,
+  CandidatePublicGalleryInfo,
   CandidateSubmissionSummary,
+  PublishedCandidateVideoEntry,
+  PublicReactionKind,
   PublicVideoSlotSummary,
   SubmissionKind,
   SubmissionPublicPhaseStatus,
@@ -371,7 +376,7 @@ function evaluatePhaseAcceptance(phase: DbPhaseRowLike): {
   return { acceptingNow: true, closedReason: null };
 }
 
-function extractSubmissionBundle(
+export function extractSubmissionBundle(
   row: DbSubmissionRowLike | LocalSubmissionRecord,
 ): DualTextSubmissionPayload {
   const parsed = parseDualTextContent(row.textContent, row.status);
@@ -550,36 +555,52 @@ export async function getCandidateSubmissionStatus(input: {
   };
   progression: CandidateProgressionRecord;
   accessRevoked: boolean;
+  publicGallery: CandidatePublicGalleryInfo | null;
   phases: SubmissionPublicPhaseStatus[];
 }> {
   await assertDatabaseReady();
   const candidate = await verifyCandidateCredentials(input.referenceCode, input.email);
 
-  const [phaseRows, submissionRows, storedProgression] = await Promise.all([
-    withDbMode<[DbPhaseRowLike[], DbSubmissionRowLike[]]>({
-      pg: () =>
-        Promise.all([
-          db.select().from(phasesTable).orderBy(asc(phasesTable.sortOrder)),
-          db
-            .select()
-            .from(submissionsTable)
-            .where(eq(submissionsTable.registrationId, candidate.id)),
-        ]),
-      rest: () =>
-        Promise.all([
-          listPhasesViaSupabaseRest(),
-          getCandidateSubmissionsViaSupabaseRest(candidate.id),
-        ]),
-      local: async () => {
-        const store = await readJsonStore();
-        return [
-          store.phases.map((p, idx) => toDbPhaseLikeFromLocal(p, idx)),
-          (store.submissions || []).filter((s) => s.registrationId === candidate.id),
-        ];
-      },
-    }),
-    getCandidateProgressionForRegistration(candidate.id),
-  ]).then(([[phases, subs], prog]) => [phases, subs, prog] as const);
+  const [phaseRows, submissionRows, storedProgression, publishedMap, engagementMap] =
+    await Promise.all([
+      withDbMode<[DbPhaseRowLike[], DbSubmissionRowLike[]]>({
+        pg: () =>
+          Promise.all([
+            db.select().from(phasesTable).orderBy(asc(phasesTable.sortOrder)),
+            db
+              .select()
+              .from(submissionsTable)
+              .where(eq(submissionsTable.registrationId, candidate.id)),
+          ]),
+        rest: () =>
+          Promise.all([
+            listPhasesViaSupabaseRest(),
+            getCandidateSubmissionsViaSupabaseRest(candidate.id),
+          ]),
+        local: async () => {
+          const store = await readJsonStore();
+          return [
+            store.phases.map((p, idx) => toDbPhaseLikeFromLocal(p, idx)),
+            (store.submissions || []).filter((s) => s.registrationId === candidate.id),
+          ];
+        },
+      }),
+      getCandidateProgressionForRegistration(candidate.id),
+      readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+        'publishedVideos',
+        {},
+      ).catch(() => ({}) as Record<string, PublishedCandidateVideoEntry>),
+      readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+        'videoEngagement',
+        {},
+      ).catch(() => ({}) as Record<string, CandidateEngagementRecord>),
+    ]).then(([[phases, subs], prog, pubMap, engMap]) => [
+      phases,
+      subs,
+      prog,
+      pubMap,
+      engMap,
+    ] as const);
 
   const progression: CandidateProgressionRecord = storedProgression || {
     registrationId: candidate.id,
@@ -591,6 +612,34 @@ export async function getCandidateSubmissionStatus(input: {
         : String(candidate.createdAt || new Date().toISOString()),
   };
   const accessRevoked = progression.decision === 'eliminated';
+
+  const pubEntry = publishedMap[candidate.id];
+  const engEntry = engagementMap[candidate.id];
+  const defaultReactions: Record<PublicReactionKind, number> = {
+    bravo: 0,
+    eloquent: 0,
+    inspirant: 0,
+    coup_de_coeur: 0,
+  };
+  const publicGallery: CandidatePublicGalleryInfo | null =
+    !accessRevoked && pubEntry?.published && pubEntry.shortCode
+      ? {
+          published: true,
+          shortCode: pubEntry.shortCode,
+          shortPath: `/v/${pubEntry.shortCode}`,
+          heartsCount: Number(engEntry?.heartsCount || 0),
+          reactions: {
+            bravo: Number(engEntry?.reactions?.bravo || defaultReactions.bravo),
+            eloquent: Number(engEntry?.reactions?.eloquent || defaultReactions.eloquent),
+            inspirant: Number(engEntry?.reactions?.inspirant || defaultReactions.inspirant),
+            coup_de_coeur: Number(
+              engEntry?.reactions?.coup_de_coeur || defaultReactions.coup_de_coeur,
+            ),
+          },
+          commentsCount: Array.isArray(engEntry?.comments) ? engEntry.comments.length : 0,
+          publishedAt: pubEntry.publishedAt,
+        }
+      : null;
 
   const byPhase = new Map<string, DbSubmissionRowLike>(
     submissionRows.map((s) => [s.phaseId, s]),
@@ -633,6 +682,7 @@ export async function getCandidateSubmissionStatus(input: {
     },
     progression,
     accessRevoked,
+    publicGallery,
     phases: phaseStatuses,
   };
 }
@@ -1220,19 +1270,16 @@ export async function completeCandidateSubmission(input: {
   return mapCandidateSubmissionSummary(savedRow);
 }
 
-export async function listAdminSubmissions(filters?: {
-  phaseId?: string;
-  status?: string;
-}): Promise<{
-  storageConfigured: boolean;
-  uploadMode: SubmissionUploadMode;
-  storageStats: AdminStorageStats;
-  submissions: AdminSubmissionItem[];
-}> {
+export async function fetchAllSubmissionsWithRelations(): Promise<
+  Array<{
+    submission: DbSubmissionRowLike;
+    registration: DbRegistrationRowLike;
+    phase: DbPhaseRowLike;
+  }>
+> {
   await assertDatabaseReady();
 
-  // Récupération de l'ensemble des dépôts pour garantir une jauge de quota 1 Go exacte même si un filtre est actif
-  const allRows = await withDbMode<
+  return withDbMode<
     Array<{
       submission: DbSubmissionRowLike;
       registration: DbRegistrationRowLike;
@@ -1274,6 +1321,29 @@ export async function listAdminSubmissions(filters?: {
         .filter((x): x is NonNullable<typeof x> => Boolean(x));
     },
   });
+}
+
+export async function listAdminSubmissions(filters?: {
+  phaseId?: string;
+  status?: string;
+}): Promise<{
+  storageConfigured: boolean;
+  uploadMode: SubmissionUploadMode;
+  storageStats: AdminStorageStats;
+  submissions: AdminSubmissionItem[];
+}> {
+  // Récupération de l'ensemble des dépôts pour garantir une jauge de quota 1 Go exacte même si un filtre est actif
+  const [allRows, publishedMap, engagementMap] = await Promise.all([
+    fetchAllSubmissionsWithRelations(),
+    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    ).catch(() => ({}) as Record<string, PublishedCandidateVideoEntry>),
+    readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+      'videoEngagement',
+      {},
+    ).catch(() => ({}) as Record<string, CandidateEngagementRecord>),
+  ]);
 
   let totalBytes = 0;
   let fileCount = 0;
@@ -1321,6 +1391,18 @@ export async function listAdminSubmissions(filters?: {
       const v2Size = bundle.video2?.sizeBytes || 0;
       const primaryVideo = bundle.video1 || bundle.video2 || null;
 
+      const pubEntry = publishedMap[registration.id];
+      const isPublishedThisSubmission = Boolean(
+        pubEntry?.published && pubEntry.submissionId === submission.id,
+      );
+      const eng = engagementMap[registration.id];
+      const reactionsTotal = eng?.reactions
+        ? Number(eng.reactions.bravo || 0) +
+          Number(eng.reactions.eloquent || 0) +
+          Number(eng.reactions.inspirant || 0) +
+          Number(eng.reactions.coup_de_coeur || 0)
+        : 0;
+
       return {
         id: submission.id,
         registrationId: registration.id,
@@ -1347,6 +1429,11 @@ export async function listAdminSubmissions(filters?: {
         totalFileBytes: v1Size + v2Size,
         status: submission.status,
         organizerNote: submission.organizerNote || '',
+        publishedToGallery: isPublishedThisSubmission,
+        shortCode: pubEntry?.shortCode || null,
+        heartsCount: Number(eng?.heartsCount || 0),
+        reactionsTotal,
+        commentsCount: Array.isArray(eng?.comments) ? eng.comments.length : 0,
         createdAt:
           submission.createdAt instanceof Date
             ? submission.createdAt.toISOString()
@@ -1474,10 +1561,44 @@ export async function getAdminSubmissionAccess(
   };
 }
 
-export async function resolveLocalSubmissionFile(token: string): Promise<{
+export async function createPublicVideoStreamUrl(
+  slot: VideoSlotSubmission | null | undefined,
+): Promise<string | null> {
+  if (!slot || !slot.storagePath) return null;
+
+  if (isSupabaseAdminConfigured()) {
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.storage
+      .from(SUBMISSIONS_BUCKET)
+      .createSignedUrl(slot.storagePath, 3600);
+    return !error && data?.signedUrl ? data.signedUrl : null;
+  }
+
+  const diskPath = resolveSafeUploadDiskPath(slot.storagePath);
+  try {
+    await fs.access(diskPath);
+  } catch {
+    return null;
+  }
+
+  const streamToken = signTokenPayload({
+    purpose: 'public-video-stream',
+    storagePath: slot.storagePath,
+    fileName: slot.fileName || 'video.mp4',
+    mimeType: slot.mimeType || 'video/mp4',
+    exp: Date.now() + 3600 * 1000,
+  });
+  return `/api/public/video-file?token=${encodeURIComponent(streamToken)}`;
+}
+
+export async function resolveLocalSubmissionFileMeta(
+  token: string,
+  allowedPurposes: string[] = ['local-download'],
+): Promise<{
   fileName: string;
   mimeType: string;
-  buffer: Buffer;
+  diskPath: string;
+  sizeBytes: number;
 }> {
   const payload = verifyTokenPayload<{
     purpose?: string;
@@ -1487,21 +1608,49 @@ export async function resolveLocalSubmissionFile(token: string): Promise<{
     exp?: number;
   }>(token);
 
-  if (!payload || payload.purpose !== 'local-download' || !payload.storagePath) {
-    throw new SubmissionHttpError(401, 'Lien de téléchargement expiré ou invalide.');
+  if (
+    !payload ||
+    !payload.purpose ||
+    !allowedPurposes.includes(payload.purpose) ||
+    !payload.storagePath
+  ) {
+    throw new SubmissionHttpError(401, 'Lien vidéo expiré ou invalide.');
   }
 
   const diskPath = resolveSafeUploadDiskPath(payload.storagePath);
+  try {
+    const stat = await fs.stat(diskPath);
+    if (!stat.isFile()) {
+      throw new SubmissionHttpError(404, 'Fichier introuvable.');
+    }
+    return {
+      fileName: sanitizeFileName(payload.fileName || 'production.mp4'),
+      mimeType: payload.mimeType || 'video/mp4',
+      diskPath,
+      sizeBytes: stat.size,
+    };
+  } catch (err) {
+    if (err instanceof SubmissionHttpError) throw err;
+    throw new SubmissionHttpError(404, 'Fichier introuvable.');
+  }
+}
+
+export async function resolveLocalSubmissionFile(token: string): Promise<{
+  fileName: string;
+  mimeType: string;
+  buffer: Buffer;
+}> {
+  const meta = await resolveLocalSubmissionFileMeta(token, ['local-download']);
   let buffer: Buffer;
   try {
-    buffer = await fs.readFile(diskPath);
+    buffer = await fs.readFile(meta.diskPath);
   } catch {
     throw new SubmissionHttpError(404, 'Fichier introuvable.');
   }
 
   return {
-    fileName: sanitizeFileName(payload.fileName || 'production'),
-    mimeType: payload.mimeType || 'application/octet-stream',
+    fileName: meta.fileName,
+    mimeType: meta.mimeType,
     buffer,
   };
 }

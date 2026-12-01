@@ -1060,6 +1060,39 @@ export async function saveCandidateProgressionsViaSupabaseRest(
   return normalized;
 }
 
+export async function readSiteSettingViaSupabaseRest(
+  key: string,
+): Promise<unknown> {
+  const admin = getSupabaseAdmin();
+  const { data, error } = await admin
+    .from('site_settings')
+    .select('value')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data?.value ?? null;
+}
+
+export async function saveSiteSettingViaSupabaseRest(
+  key: string,
+  value: unknown,
+): Promise<void> {
+  const admin = getSupabaseAdmin();
+  const { error } = await admin.from('site_settings').upsert(
+    {
+      key,
+      value,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' },
+  );
+  if (error) {
+    throw new Error(error.message);
+  }
+}
+
 export async function deleteRegistrationViaSupabaseRest(
   registrationId: string,
 ): Promise<boolean> {

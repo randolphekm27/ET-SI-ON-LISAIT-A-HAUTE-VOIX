@@ -155,6 +155,11 @@ export interface AdminSubmissionItem {
   totalFileBytes?: number;
   status: SubmissionStatus;
   organizerNote: string;
+  publishedToGallery?: boolean;
+  shortCode?: string | null;
+  heartsCount?: number;
+  reactionsTotal?: number;
+  commentsCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -283,5 +288,79 @@ export interface PublicSiteConfigPayload {
   }>;
   announcements: PublicAnnouncement[];
 }
+
+export type PublicReactionKind =
+  | 'bravo'
+  | 'eloquent'
+  | 'inspirant'
+  | 'coup_de_coeur';
+
+export interface PublishedCandidateVideoEntry {
+  registrationId: string;
+  submissionId: string;
+  phaseId: string;
+  shortCode: string;
+  published: boolean;
+  publishedAt: string;
+  updatedAt: string;
+}
+
+export interface PublicEncouragementComment {
+  id: string;
+  authorName: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface CandidateEngagementRecord {
+  registrationId: string;
+  heartsCount: number;
+  heartVoterHashes: string[];
+  reactions: Record<PublicReactionKind, number>;
+  reactionVoterHashes: Record<PublicReactionKind, string[]>;
+  comments: PublicEncouragementComment[];
+  updatedAt: string;
+}
+
+export interface PublicVideoSlotPlayable {
+  slot: 1 | 2;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  streamUrl: string;
+}
+
+export interface PublicCandidateVideoItem {
+  registrationId: string;
+  submissionId: string;
+  referenceCode: string;
+  shortCode: string;
+  shortPath: string;
+  candidateName: string;
+  department: string;
+  studyLevel: string;
+  phaseId: string;
+  phaseNumber: string;
+  phaseTitle: string;
+  publishedAt: string;
+  video1: PublicVideoSlotPlayable | null;
+  video2: PublicVideoSlotPlayable | null;
+  heartsCount: number;
+  reactions: Record<PublicReactionKind, number>;
+  comments: PublicEncouragementComment[];
+  viewerHasHearted: boolean;
+  viewerReactions: PublicReactionKind[];
+}
+
+export interface CandidatePublicGalleryInfo {
+  published: boolean;
+  shortCode: string;
+  shortPath: string;
+  heartsCount: number;
+  reactions: Record<PublicReactionKind, number>;
+  commentsCount: number;
+  publishedAt?: string;
+}
+
 
 

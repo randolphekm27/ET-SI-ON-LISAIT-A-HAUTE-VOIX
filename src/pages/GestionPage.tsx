@@ -11,7 +11,9 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Globe,
   HardDrive,
+  Heart,
   Layers,
   LayoutTemplate,
   Lock,
@@ -24,6 +26,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Share2,
   Smartphone,
   Trash2,
   Unlock,
@@ -57,6 +60,9 @@ import type {
   MediaAssetKey,
   NewsArticle,
   PublicationStatus,
+  PublicEncouragementComment,
+  PublicReactionKind,
+  PublishedCandidateVideoEntry,
   RegistrationRecord,
   SiteDisplayConfig,
   SiteDisplayMode,
@@ -207,6 +213,18 @@ export function GestionPage() {
   const [reviewError, setReviewError] = useState('');
   const [reviewSaving, setReviewSaving] = useState(false);
   const [copiedTextSlot, setCopiedTextSlot] = useState<1 | 2 | null>(null);
+  const [publishingSubmissionId, setPublishingSubmissionId] = useState<string | null>(
+    null,
+  );
+  const [copiedShortUrlId, setCopiedShortUrlId] = useState<string | null>(null);
+  const [inspectEngagement, setInspectEngagement] = useState<{
+    published: boolean;
+    shortCode: string | null;
+    heartsCount: number;
+    reactions: Record<PublicReactionKind, number>;
+    comments: PublicEncouragementComment[];
+  } | null>(null);
+  const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
   const [phaseDeadlines, setPhaseDeadlines] = useState<Record<string, string>>({});
   const [phaseSavingId, setPhaseSavingId] = useState<string | null>(null);
   const [phaseActionError, setPhaseActionError] = useState('');
@@ -788,6 +806,7 @@ export function GestionPage() {
   async function handleInspectSubmission(item: AdminSubmissionItem) {
     setInspectingItem(item);
     setInspectingAccess(null);
+    setInspectEngagement(null);
     setInspectError('');
     setReviewError('');
     setReviewNoteDraft(item.organizerNote || '');
@@ -799,13 +818,25 @@ export function GestionPage() {
     setPurgeLoadingSlot(null);
     setInspectLoading(true);
     try {
-      const access = await fetchApiJson<AdminSubmissionAccess>(
-        `/api/admin/submissions/${item.id}/download`,
-        {
+      const [access, engagement] = await Promise.all([
+        fetchApiJson<AdminSubmissionAccess>(
+          `/api/admin/submissions/${item.id}/download`,
+          {
+            headers: buildAuthHeaders(),
+          },
+        ),
+        fetchApiJson<{
+          published: boolean;
+          shortCode: string | null;
+          heartsCount: number;
+          reactions: Record<PublicReactionKind, number>;
+          comments: PublicEncouragementComment[];
+        }>(`/api/admin/public-videos/${encodeURIComponent(item.registrationId)}/engagement`, {
           headers: buildAuthHeaders(),
-        },
-      );
+        }).catch(() => null),
+      ]);
       setInspectingAccess(access);
+      if (engagement) setInspectEngagement(engagement);
       setReviewNote1Draft(access.text1Note || '');
       setReviewNote2Draft(access.text2Note || '');
       setReviewVideo1Draft(access.video1?.note || '');
@@ -818,6 +849,113 @@ export function GestionPage() {
       );
     } finally {
       setInspectLoading(false);
+    }
+  }
+
+  async function handleTogglePublishSubmission(item: AdminSubmissionItem) {
+    const nextPublished = !item.publishedToGallery;
+    setPublishingSubmissionId(item.id);
+    setNotice('');
+    setReviewError('');
+    try {
+      const res = await fetchApiJson<{
+        ok: boolean;
+        entry: PublishedCandidateVideoEntry;
+      }>(`/api/admin/public-videos/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ published: nextPublished }),
+      });
+
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.id === item.id
+            ? {
+                ...s,
+                publishedToGallery: res.entry.published,
+                shortCode: res.entry.shortCode,
+              }
+            : s.registrationId === item.registrationId
+              ? { ...s, publishedToGallery: false }
+              : s,
+        ),
+      );
+      setInspectingItem((prev) =>
+        prev && prev.id === item.id
+          ? {
+              ...prev,
+              publishedToGallery: res.entry.published,
+              shortCode: res.entry.shortCode,
+            }
+          : prev,
+      );
+      setInspectEngagement((prev) =>
+        prev
+          ? { ...prev, published: res.entry.published, shortCode: res.entry.shortCode }
+          : {
+              published: res.entry.published,
+              shortCode: res.entry.shortCode,
+              heartsCount: item.heartsCount || 0,
+              reactions: { bravo: 0, eloquent: 0, inspirant: 0, coup_de_coeur: 0 },
+              comments: [],
+            },
+      );
+      setNotice(
+        res.entry.published
+          ? `Les vidéos de ${item.candidateName} sont désormais en ligne (/v/${res.entry.shortCode}).`
+          : `Les vidéos de ${item.candidateName} ont été retirées de la galerie publique.`,
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Impossible de modifier la publication des vidéos.';
+      setReviewError(msg);
+      setNotice(msg);
+    } finally {
+      setPublishingSubmissionId(null);
+    }
+  }
+
+  function handleCopyShortLink(itemId: string, shortCode: string) {
+    const url = `${window.location.origin}/v/${shortCode}`;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).catch(() => {});
+      setCopiedShortUrlId(itemId);
+      setTimeout(() => setCopiedShortUrlId(null), 2200);
+    }
+  }
+
+  async function handleDeletePublicComment(registrationId: string, commentId: string) {
+    setDeletingCommentId(commentId);
+    try {
+      const res = await fetchApiJson<{
+        ok: boolean;
+        comments: PublicEncouragementComment[];
+      }>(
+        `/api/admin/public-videos/${encodeURIComponent(registrationId)}/comments/${encodeURIComponent(commentId)}`,
+        {
+          method: 'DELETE',
+          headers: buildAuthHeaders(),
+        },
+      );
+      setInspectEngagement((prev) =>
+        prev ? { ...prev, comments: res.comments } : prev,
+      );
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.registrationId === registrationId
+            ? { ...s, commentsCount: res.comments.length }
+            : s,
+        ),
+      );
+      setNotice('Commentaire d’encouragement supprimé.');
+    } catch (err) {
+      setNotice(
+        err instanceof Error ? err.message : 'Impossible de supprimer ce commentaire.',
+      );
+    } finally {
+      setDeletingCommentId(null);
     }
   }
 
@@ -3954,7 +4092,7 @@ export function GestionPage() {
                       <th className="py-3 px-4">Candidat</th>
                       <th className="py-3 px-4">Phase</th>
                       <th className="py-3 px-4">Production</th>
-                      <th className="py-3 px-4">Statut</th>
+                      <th className="py-3 px-4">Statut &amp; Public</th>
                       <th className="py-3 px-4">Date</th>
                       <th className="py-3 px-4 text-right">Actions</th>
                     </tr>
@@ -3962,6 +4100,9 @@ export function GestionPage() {
                   <tbody className="divide-y divide-ucaep-brown/10 tabular-nums">
                     {filteredSubmissions.map((item) => {
                       const badge = SUBMISSION_STATUS_META[item.status];
+                      const hasAnyVideo = Boolean(item.video1Name || item.video2Name);
+                      const isPublishing = publishingSubmissionId === item.id;
+
                       return (
                         <tr key={item.id} className="hover:bg-ucaep-paper/60 transition-colors">
                           <td className="py-3.5 px-4">
@@ -4047,14 +4188,27 @@ export function GestionPage() {
                               ) : null}
                             </div>
                           </td>
-                          <td className="py-3.5 px-4">
+                          <td className="py-3.5 px-4 space-y-1.5">
                             <span
                               className={`inline-block px-2.5 py-0.5 text-[11px] font-semibold border rounded-sm ${badge.badgeClass}`}
                             >
                               {badge.label}
                             </span>
+                            {item.publishedToGallery && item.shortCode && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ucaep-green font-semibold tabular-nums">
+                                <span className="inline-flex items-center gap-1">
+                                  <Globe className="w-3 h-3" />
+                                  <span>/v/{item.shortCode}</span>
+                                </span>
+                                <span className="text-ucaep-brown/75 font-medium inline-flex items-center gap-1">
+                                  <Heart className="w-3 h-3 text-red-700" />
+                                  <span>{item.heartsCount || 0}</span>
+                                  <span>· {item.reactionsTotal || 0} réact.</span>
+                                </span>
+                              </div>
+                            )}
                             {item.organizerNote && (
-                              <p className="text-[11px] text-ucaep-ink/60 mt-1 line-clamp-1">
+                              <p className="text-[11px] text-ucaep-ink/60 line-clamp-1">
                                 Note : {item.organizerNote}
                               </p>
                             )}
@@ -4063,11 +4217,47 @@ export function GestionPage() {
                             {formatFrenchDate(item.updatedAt)}
                           </td>
                           <td className="py-3.5 px-4 text-right">
-                            <div className="inline-flex items-center gap-1.5">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {hasAnyVideo && (
+                                <button
+                                  type="button"
+                                  disabled={isPublishing}
+                                  onClick={() => handleTogglePublishSubmission(item)}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                                    item.publishedToGallery
+                                      ? 'bg-emerald-50 text-emerald-900 border-emerald-400 hover:bg-emerald-100'
+                                      : 'bg-white text-ucaep-brown border-ucaep-brown/25 hover:border-ucaep-gold'
+                                  }`}
+                                >
+                                  <Globe className="w-3.5 h-3.5" />
+                                  <span>
+                                    {isPublishing
+                                      ? '...'
+                                      : item.publishedToGallery
+                                        ? 'En ligne'
+                                        : 'Mettre en ligne'}
+                                  </span>
+                                </button>
+                              )}
+                              {item.publishedToGallery && item.shortCode && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyShortLink(item.id, item.shortCode!)
+                                  }
+                                  title="Copier le lien court public"
+                                  className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-semibold rounded-sm border border-ucaep-brown/20 bg-white text-ucaep-brown hover:bg-ucaep-paper whitespace-nowrap shrink-0"
+                                >
+                                  <Share2 className="w-3 h-3" />
+                                  <span>
+                                    {copiedShortUrlId === item.id ? 'Copié' : 'Lien'}
+                                  </span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleInspectSubmission(item)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16]"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] whitespace-nowrap shrink-0"
                               >
                                 <Eye className="w-3.5 h-3.5" />
                                 <span>Voir / Évaluer</span>
@@ -4698,6 +4888,121 @@ export function GestionPage() {
                                   );
                                 })}
                               </div>
+
+                              {/* SECTION 3 : PUBLICATION SUR LE SITE & ENCOURAGEMENTS PUBLICS */}
+                              {(inspectingAccess.video1 || inspectingAccess.video2) && (
+                                <div className="p-5 bg-ucaep-paper/70 border border-ucaep-brown/20 rounded-sm space-y-4">
+                                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ucaep-brown/12 pb-3">
+                                    <div>
+                                      <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
+                                        Diffusion publique &amp; soutien
+                                      </p>
+                                      <h4 className="font-serif text-xl font-semibold text-ucaep-brown">
+                                        3. Publication des 2 vidéos sur le site
+                                      </h4>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={publishingSubmissionId === inspectingItem.id}
+                                        onClick={() => handleTogglePublishSubmission(inspectingItem)}
+                                        className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-sm border transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 ${
+                                          inspectingItem.publishedToGallery
+                                            ? 'bg-emerald-50 text-emerald-900 border-emerald-400 hover:bg-emerald-100'
+                                            : 'bg-ucaep-gold text-ucaep-ink border-ucaep-gold hover:bg-[#c38c2d]'
+                                        }`}
+                                      >
+                                        <Globe className="w-3.5 h-3.5" />
+                                        <span>
+                                          {publishingSubmissionId === inspectingItem.id
+                                            ? 'Mise à jour...'
+                                            : inspectingItem.publishedToGallery
+                                              ? 'Retirer de la galerie publique'
+                                              : 'Mettre les vidéos en ligne'}
+                                        </span>
+                                      </button>
+
+                                      {inspectingItem.publishedToGallery &&
+                                        inspectingItem.shortCode && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleCopyShortLink(
+                                                inspectingItem.id,
+                                                inspectingItem.shortCode!,
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper whitespace-nowrap shrink-0"
+                                          >
+                                            <Copy className="w-3.5 h-3.5" />
+                                            <span>
+                                              {copiedShortUrlId === inspectingItem.id
+                                                ? 'Lien copié'
+                                                : `Copier /v/${inspectingItem.shortCode}`}
+                                            </span>
+                                          </button>
+                                        )}
+                                    </div>
+                                  </div>
+
+                                  {inspectEngagement && (
+                                    <div className="space-y-3">
+                                      <div className="flex flex-wrap items-center gap-4 text-xs text-ucaep-brown tabular-nums">
+                                        <span className="inline-flex items-center gap-1.5 font-semibold">
+                                          <Heart className="w-3.5 h-3.5 text-red-700" />
+                                          <span>{inspectEngagement.heartsCount} cœur(s)</span>
+                                        </span>
+                                        <span>
+                                          Bravo : {inspectEngagement.reactions.bravo} · Éloquent :{' '}
+                                          {inspectEngagement.reactions.eloquent} · Inspirant :{' '}
+                                          {inspectEngagement.reactions.inspirant} · Coup de cœur :{' '}
+                                          {inspectEngagement.reactions.coup_de_coeur}
+                                        </span>
+                                      </div>
+
+                                      {inspectEngagement.comments.length > 0 && (
+                                        <div className="space-y-2 pt-2 border-t border-ucaep-brown/10">
+                                          <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-brown/75">
+                                            Messages du public ({inspectEngagement.comments.length})
+                                          </p>
+                                          <div className="space-y-2 max-h-44 overflow-y-auto pr-1">
+                                            {inspectEngagement.comments.map((c) => (
+                                              <div
+                                                key={c.id}
+                                                className="p-2.5 bg-white border border-ucaep-brown/15 rounded-sm flex items-start justify-between gap-3 text-xs"
+                                              >
+                                                <div className="space-y-0.5 min-w-0">
+                                                  <p className="font-semibold text-ucaep-brown">
+                                                    {c.authorName}
+                                                  </p>
+                                                  <p className="text-ucaep-ink/85 break-words">
+                                                    {c.message}
+                                                  </p>
+                                                </div>
+                                                <button
+                                                  type="button"
+                                                  disabled={deletingCommentId === c.id}
+                                                  onClick={() =>
+                                                    handleDeletePublicComment(
+                                                      inspectingItem.registrationId,
+                                                      c.id,
+                                                    )
+                                                  }
+                                                  className="p-1 text-red-800 hover:bg-red-50 border border-red-200 rounded-sm shrink-0"
+                                                  title="Supprimer ce commentaire"
+                                                >
+                                                  <Trash2 className="w-3.5 h-3.5" />
+                                                </button>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           );
                         })()}

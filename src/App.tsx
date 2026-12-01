@@ -19,6 +19,8 @@ import {
 } from './pages/LegalPages';
 import { GestionPage } from './pages/GestionPage';
 import { DepotPage } from './pages/DepotPage';
+import { VideosPage } from './pages/VideosPage';
+import { CandidateVideoPage } from './pages/CandidateVideoPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 
 function AppRoutes() {
@@ -29,6 +31,8 @@ function AppRoutes() {
     return (
       <Routes>
         <Route path="/" element={<SinglePhasePage />} />
+        <Route path="/videos" element={<VideosPage />} />
+        <Route path="/v/:code" element={<CandidateVideoPage />} />
         <Route path="/depot" element={<DepotPage />} />
         <Route
           path="/annonces"
@@ -58,6 +62,8 @@ function AppRoutes() {
       <Route path="/" element={<HomePage />} />
       <Route path="/concours" element={<ConcoursPage />} />
       <Route path="/parcours" element={<ParcoursPage />} />
+      <Route path="/videos" element={<VideosPage />} />
+      <Route path="/v/:code" element={<CandidateVideoPage />} />
       <Route path="/annonces" element={<AnnoncesPage />} />
       <Route path="/annonces/:slug" element={<AnnoncesPage />} />
       <Route path="/actualites" element={<ActualitesPage />} />

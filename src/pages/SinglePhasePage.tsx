@@ -27,13 +27,8 @@ import {
   useSpring,
   useTransform,
 } from 'motion/react';
-import {
-  BrandPatternBand,
-  BrandPatternCircle,
-  BrandPatternEdge,
-  BrandPatternSurface,
-  BrandPatternWave,
-} from '../components/BrandPattern';
+import { BrandPatternBand, BrandPatternCircle, BrandPatternEdge, BrandPatternSurface, BrandPatternWave } from '../components/BrandPattern';
+import { CandidateVideoShowcaseCard } from '../components/CandidateVideoShowcaseCard';
 import { EditorialImage } from '../components/EditorialImage';
 import { InteractiveRubric } from '../components/InteractiveRubric';
 import {
@@ -50,7 +45,12 @@ import { fetchApiJson } from '../lib/api';
 import { formatFrenchDate, usePageSeo } from '../lib/format';
 import { EDITORIAL_EASE, EDITORIAL_SPRING } from '../lib/motion';
 import { useSiteConfig } from '../lib/site-config';
-import type { CompetitionPhase, PublicSiteConfigPayload } from '../types/competition';
+import { fetchPublicVideoApi } from '../lib/visitor-id';
+import type {
+  CompetitionPhase,
+  PublicCandidateVideoItem,
+  PublicSiteConfigPayload,
+} from '../types/competition';
 
 interface PhaseEpreuveCard {
   number: string;
@@ -98,133 +98,59 @@ interface PhaseEditorialDossier {
 
 const PHASE_EDITORIAL_DOSSIERS: Record<string, PhaseEditorialDossier> = {
   'phase-1': {
-    sectionKicker: 'Étape 01 · Présentation de la phase',
+    sectionKicker: 'Étape 01 · Phase en cours',
     sectionTitle: 'Phase 1 — La Plume',
-    sectionSubtitle: 'Écrire deux textes personnels, puis les lire face caméra',
+    sectionSubtitle: 'Deux textes personnels, deux vidéos face caméra',
     introParagraphs: [
-      "Dans cette première phase, vous travaillez chez vous sur deux créations écrites personnelles avant de les enregistrer en vidéo. L'objectif est simple : apprendre à organiser vos idées par écrit, à trouver des mots précis sans artifice, puis à transmettre le sens de votre texte à l'oral.",
-      "Le jury n'attend pas un vocabulaire compliqué ni des tournures artificielles. Une page claire, sincère et bien construite vaut toujours mieux qu'un texte surchargé. L'exercice mobilise à la fois votre sens de l'observation, la correction de la langue française et votre capacité à lire à haute voix avec un débit posé.",
-      "La Phase 1 est qualificative : les deux textes et leurs vidéos sont évalués sur 20 points par deux lecteurs différents, sous code d'anonymat. Les candidats retenus accèdent ensuite à la Phase 2 (« La Connaissance »).",
+      "Écrivez deux textes personnels puis lisez chacun face caméra (5 min max par vidéo). Les copies et vidéos sont notées sur 20 points sous anonymat avant la Phase 2.",
     ],
     maskedSummary:
-      "La Phase 1 demande deux créations écrites individuelles accompagnées chacune d'une lecture vidéo (jusqu'à 5 minutes). Les intitulés exacts des deux exercices sont publiés automatiquement à l'ouverture officielle de la phase.",
+      "Deux textes originaux et deux lectures vidéo (≤ 5 min chacune). Les intitulés s'affichent automatiquement à l'ouverture.",
     timelineWindow: 'Jours 1 à 5 · En ligne',
-    deliverableSummary: '2 textes originaux + 2 vidéos (≤ 5 min chacune)',
-    outcomeSummary: 'Qualification vers la Phase 2 (« La Connaissance »)',
-    epreuvesHeading: 'Présentation des deux épreuves de La Plume',
-    epreuvesLead:
-      'Vous devez réaliser ces deux exercices dans l’ordre : rédiger chaque texte personnellement, puis vous filmer en train de le lire ou de l’interpréter.',
+    deliverableSummary: '2 textes + 2 vidéos (≤ 5 min)',
+    outcomeSummary: 'Qualification vers la Phase 2',
+    epreuvesHeading: 'Les deux épreuves',
+    epreuvesLead: 'Rédigez chaque texte puis enregistrez sa lecture vidéo.',
     epreuves: [
       {
         number: '01',
-        tag: 'Épreuve 01 · Autoportrait littéraire',
+        tag: 'Épreuve 01',
         duration: 'Texte + vidéo (≤ 5 min)',
         title: '« Je suis… »',
         summary:
-          "Vous rédigez un autoportrait littéraire qui montre qui vous êtes au-delà de votre nom, de votre filière ou de votre année d'études. Par exemple, vous pouvez partir d'une habitude qui vous caractérise, d'un souvenir d'apprentissage, d'une contradiction que vous traversez ou d'un projet qui guide vos choix.",
+          "Autoportrait libre : racontez qui vous êtes au-delà de votre filière, par un récit, une lettre, un monologue ou un poème.",
         concreteAdvice:
-          "Évitez la simple fiche d'état civil (« Je m'appelle…, je suis en Licence 2… »). Préférez un angle précis : une scène vécue, une conviction ou une image qui explique votre manière de voir le monde.",
-        extraParagraphs: [
-          "Ce premier défi vous laisse le choix de la forme : récit autobiographique, lettre adressée à vous-même, monologue intérieur, poème ou prose construite. Ce qui compte, c'est que le lecteur découvre une réflexion véritablement personnelle.",
-          "Avant de tourner la vidéo, relisez votre texte à voix haute crayon en main : supprimez les phrases trop longues qui coupent votre souffle et vérifiez que l'ouverture donne tout de suite envie d'écouter.",
-        ],
-        formatsLabel: 'Formes d’écriture libres',
-        formats:
-          'Récit personnel, lettre à soi-même, monologue, poème ou prose littéraire en français.',
+          "Évitez la simple fiche d'identité : partez d'un souvenir, d'une conviction ou d'une scène vécue.",
+        extraParagraphs: [],
+        formatsLabel: 'Formes admises',
+        formats: 'Récit, lettre, monologue, poème ou prose en français.',
       },
       {
         number: '02',
-        tag: 'Épreuve 02 · Parole gardée sous silence',
+        tag: 'Épreuve 02',
         duration: 'Texte + vidéo (≤ 5 min)',
         title: "« Les mots que l'on n'ose pas dire »",
         summary:
-          "Vous mettez par écrit une pensée, une gratitude, un constat ou une vérité que l'on retient souvent par pudeur, par crainte ou par manque d'occasion. Vous pouvez vous adresser à un proche, à un enseignant, à votre promotion ou à la société.",
+          "Exprimez une pensée, une gratitude ou une vérité retenue par pudeur, adressée à un proche, un enseignant ou votre génération.",
         concreteAdvice:
-          "Il n'est pas nécessaire d'inventer une histoire tragique. Une reconnaissance jamais exprimée, un regret lucide ou une question honnête sur nos habitudes collectives touchent davantage lorsqu'ils sonnent juste.",
-        extraParagraphs: [
-          "Vous pouvez choisir la forme d'une lettre que l'on n'a jamais envoyée, d'un poème, d'un monologue ou d'un court récit. Gardez un fil conducteur clair entre le début et la fin du texte.",
-          "L'usage ponctuel d'une expression ou d'un proverbe en langue nationale béninoise est permis s'il éclaire naturellement le propos en français.",
-        ],
-        formatsLabel: 'Supports admis',
+          "Restez sincère et gardez un fil clair du début à la fin du texte.",
+        extraParagraphs: [],
+        formatsLabel: 'Formes admises',
         formats:
-          'Lettre non envoyée, poème, monologue ou récit personnel en français (touches de langues nationales possibles).',
+          'Lettre, poème, monologue ou récit en français (touches de langues nationales possibles).',
       },
     ],
-    guideHeading: 'Ce qu’il faut produire, comment travailler et comment filmer',
-    guideLead:
-      'Suivez ces trois volets pour préparer vos écrits, enregistrer vos vidéos sans matériel complexe et vérifier votre dossier.',
-    guideTabs: [
-      {
-        tabLabel: '01 · Ce que vous devez produire',
-        kicker: 'Étape 03 · Livrables attendus',
-        title: 'Deux textes distincts et leurs deux vidéos correspondantes',
-        paragraphs: [
-          "À l'issue de la Phase 1, votre dossier complet comprend deux créations écrites distinctes — une pour « Je suis… » et une pour « Les mots que l'on n'ose pas dire » — ainsi qu'une vidéo de lecture ou d'interprétation pour chacun des deux textes.",
-          "Chaque vidéo doit correspondre fidèlement au texte écrit que vous avez soumis : ne déposez pas un brouillon différent de ce que vous lisez face caméra. Les deux travaux sont strictement individuels.",
-        ],
-        checklist: [
-          'Texte 1 (« Je suis… ») déposé dans votre espace candidat.',
-          'Texte 2 (« Les mots que l’on n’ose pas dire ») déposé séparément.',
-          'Deux vidéos claires et audibles (chacune de 5 minutes maximum).',
-        ],
-      },
-      {
-        tabLabel: '02 · Comment vous y prendre',
-        kicker: 'Étape 04 · Méthode de travail',
-        title: 'Avancer par étapes simples, de l’idée à la relecture orale',
-        paragraphs: [
-          "Commencez par noter sur une feuille ce que vous voulez vraiment dire en deux ou trois idées simples, sans chercher tout de suite de « belles phrases ». Rédigez ensuite un premier jet continu pour ne pas bloquer sur chaque mot.",
-          "Une fois le texte terminé, lisez-le debout à voix haute. Vous repérerez immédiatement les répétitions, les phrases trop lourdes et les endroits où vous manquez d'air. Corrigez ces passages avant même de sortir votre téléphone.",
-        ],
-        checklist: [
-          'Jour 1 : poser vos idées et rédiger le premier jet des deux textes.',
-          'Jour 2 : relire à voix haute, corriger l’orthographe et chronométrer la lecture.',
-          'Jour 3 : enregistrer vos vidéos au calme et déposer l’ensemble avant clôture.',
-        ],
-      },
-      {
-        tabLabel: '03 · Enregistrer votre vidéo',
-        kicker: 'Étape 05 · Préparation technique',
-        title: 'Un téléphone portable dans un endroit calme suffit',
-        paragraphs: [
-          "Aucun studio ni matériel professionnel n'est demandé. Installez-vous dans une salle fermée ou un coin calme, face à une fenêtre ou une lampe douce (évitez d'avoir la lumière vive derrière votre dos), et calez votre téléphone à hauteur des yeux.",
-          "Faites un court essai de dix secondes et écoutez-le au casque pour vérifier que votre voix porte sans écho ni bruit de ventilateur. Évitez les musiques de fond ou les effets de montage : le jury souhaite entendre votre voix et votre diction clairement.",
-        ],
-        checklist: [
-          'Cadrage stable, visage bien éclairé, loin des bruits extérieurs.',
-          'Articulation nette, rythme posé et pauses entre les idées.',
-          'Vérifier que la vidéo ne dépasse pas 05:00 avant l’envoi.',
-        ],
-      },
-    ],
-    equityRules: [
-      {
-        kicker: 'Anonymat',
-        title: 'Vos copies sont lues sous code UCAEP',
-        description:
-          "Les membres du jury ne voient ni votre nom, ni votre filière, ni votre année d'études pendant l'évaluation. Ce code protège l'impartialité de la notation.",
-      },
-      {
-        kicker: 'Originalité',
-        title: 'Pourquoi l’IA et le plagiat sont interdits',
-        description:
-          "Le concours évalue votre propre écriture et votre voix. Un texte généré par intelligence artificielle ou recopié entraîne la disqualification dès la vérification.",
-      },
-      {
-        kicker: 'Langues',
-        title: 'Français et expressions béninoises',
-        description:
-          "La langue de rédaction est le français. Quelques mots ou proverbes en langue nationale peuvent être utilisés s'ils enrichissent naturellement le texte.",
-      },
-    ],
+    guideHeading: 'Méthode rapide',
+    guideLead: 'Trois repères essentiels.',
+    guideTabs: [],
+    equityRules: [],
     checklistBeforeSend: [
-      'J’ai relu mes deux textes personnels et vérifié qu’aucun passage n’est copié.',
-      'J’ai vérifié que chaque vidéo dure moins de 5 minutes et que le son est audible.',
-      'Chaque vidéo lit fidèlement le texte correspondant soumis dans l’espace dépôt.',
-      'Mes deux vidéos (Vidéo 1 et Vidéo 2) sont au format MP4, MOV ou WebM et pèsent chacune moins de 100 Mo.',
+      'Deux textes 100 % originaux (sans IA ni plagiat).',
+      'Deux vidéos audibles de moins de 5 min (< 100 Mo chacune).',
+      'Chaque vidéo lit fidèlement le texte déposé.',
     ],
     practicalNote:
-      'Notation sur 20 points en double correction anonyme. Après affichage des résultats sous code, vous disposez de 24 heures pour signaler par écrit toute erreur matérielle.',
+      'Notation sur 20 points sous anonymat (2 lecteurs).',
   },
   'phase-2': {
     sectionKicker: 'Étape 01 · Présentation de la phase',
@@ -738,20 +664,18 @@ function PlumeDarkStageHero({
                 <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-1" />
               </Link>
               <a
-                href="#comprendre-phase"
+                href="#videos-candidats"
                 className="btn-tactile inline-flex items-center justify-center gap-2 px-5 py-3.5 text-xs font-semibold uppercase tracking-wider rounded-[4px] border border-[#D19A3A]/75 bg-[#0C0705]/45 text-[#F7E6C8] hover:bg-[#D19A3A]/15 whitespace-nowrap shrink-0"
               >
-                <span>Consulter les consignes</span>
+                <span>Vidéos des candidats</span>
                 <ArrowDown className="w-3.5 h-3.5" />
               </a>
-              {activePhase.isRevealed && (
-                <a
-                  href="#exemple-texte"
-                  className="editorial-underline py-2 text-xs sm:text-sm font-semibold text-[#F7E6C8] hover:text-[#D19A3A] transition-colors whitespace-nowrap shrink-0"
-                >
-                  Lire l&apos;exemple de texte
-                </a>
-              )}
+              <a
+                href="#comprendre-phase"
+                className="editorial-underline py-2 text-xs sm:text-sm font-semibold text-[#F7E6C8] hover:text-[#D19A3A] transition-colors whitespace-nowrap shrink-0"
+              >
+                Les 2 épreuves
+              </a>
             </motion.div>
           </div>
 
@@ -828,7 +752,7 @@ function PlumeDarkStageHero({
               })}
             </div>
             <p className="text-[#F7E6C8]/75">
-              Guide complet du candidat : consignes, préparation, barème et dépôt réunis ici.
+              Phase 1 · Deux textes, deux vidéos, et les prestations des candidats en ligne.
             </p>
           </div>
         </div>
@@ -843,11 +767,54 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
   const [expandedAnnId, setExpandedAnnId] = useState<string | null>(null);
   const [expandedEpreuves, setExpandedEpreuves] = useState<Record<string, boolean>>({});
   const [activeGuideTab, setActiveGuideTab] = useState(0);
+  const [showPlumeExample, setShowPlumeExample] = useState(false);
+
+  const [publicVideos, setPublicVideos] = useState<PublicCandidateVideoItem[]>([]);
+  const [videosLoading, setVideosLoading] = useState(true);
+  const [videosError, setVideosError] = useState('');
 
   useEffect(() => {
     setExpandedEpreuves({});
     setActiveGuideTab(0);
+    setShowPlumeExample(false);
   }, [activePhase?.id]);
+
+  useEffect(() => {
+    let active = true;
+    async function loadPublicVideos() {
+      setVideosLoading(true);
+      setVideosError('');
+      try {
+        const res = await fetchPublicVideoApi<{
+          items: PublicCandidateVideoItem[];
+          totalPublished: number;
+        }>('/api/public/videos?sort=recent');
+        if (!active) return;
+        setPublicVideos(res.items || []);
+      } catch (err) {
+        if (!active) return;
+        setVideosError(
+          err instanceof Error
+            ? err.message
+            : 'Impossible de charger les vidéos des candidats.',
+        );
+      } finally {
+        if (active) setVideosLoading(false);
+      }
+    }
+    loadPublicVideos();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handlePublicVideoUpdate(updated: PublicCandidateVideoItem) {
+    setPublicVideos((prev) =>
+      prev.map((entry) =>
+        entry.registrationId === updated.registrationId ? updated : entry,
+      ),
+    );
+  }
 
   const [contactOpen, setContactOpen] = useState(false);
   const [contactName, setContactName] = useState('');
@@ -919,6 +886,7 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
     return <div className="min-h-screen bg-ucaep-paper" />;
   }
 
+  const isPhase1 = activePhase.id === 'phase-1';
   const isPresentiel =
     activePhase.format === 'En présentiel' || activePhase.id === 'phase-3';
   const dossier =
@@ -1142,27 +1110,116 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
       )}
 
       <SectionAnchorRail
-        items={[
-          { id: 'comprendre-phase', num: '01', label: 'Guide de la phase' },
-          {
-            id: 'atelier-video',
-            num: '02',
-            label: isPresentiel ? 'Préparer son passage' : 'Préparer sa vidéo',
-          },
-          { id: 'consignes', num: '03', label: 'Vérifier & barème' },
-          {
-            id: 'depot-production',
-            num: '04',
-            label: isPresentiel ? 'Finale présentiel' : 'Déposer',
-          },
-          { id: 'informations', num: '05', label: 'Annonces & contact' },
-        ]}
+        items={
+          isPhase1
+            ? [
+                { id: 'videos-candidats', num: '01', label: 'Vidéos' },
+                { id: 'comprendre-phase', num: '02', label: 'Épreuves' },
+                { id: 'consignes', num: '03', label: 'Barème' },
+                { id: 'depot-production', num: '04', label: 'Déposer' },
+                { id: 'informations', num: '05', label: 'Annonces' },
+              ]
+            : [
+                { id: 'videos-candidats', num: '01', label: 'Vidéos' },
+                { id: 'comprendre-phase', num: '02', label: 'Guide de la phase' },
+                {
+                  id: 'atelier-video',
+                  num: '03',
+                  label: isPresentiel ? 'Préparer son passage' : 'Préparer sa vidéo',
+                },
+                { id: 'consignes', num: '04', label: 'Vérifier & barème' },
+                {
+                  id: 'depot-production',
+                  num: '05',
+                  label: isPresentiel ? 'Finale présentiel' : 'Déposer',
+                },
+                { id: 'informations', num: '06', label: 'Annonces & contact' },
+              ]
+        }
       />
 
-      {/* SECTION 2 : GUIDE PROGRESSIF DE LA PHASE ACTIVE (ÉTAPES 1 À 5 SANS RÉPÉTITION) */}
+      {/* SECTION PUBLIQUE : VIDÉOS DES CANDIDATS, COEURS & RÉACTIONS */}
+      <section
+        id="videos-candidats"
+        className="relative scroll-mt-20 py-12 lg:py-16 bg-[#FBF9F5] border-b border-ucaep-brown/14"
+      >
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 lg:px-12 space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-ucaep-green">
+                Galerie publique
+              </p>
+              <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-ucaep-brown">
+                Vidéos des candidats
+              </h2>
+              {publicVideos.length > 0 && (
+                <p className="text-sm text-ucaep-ink/80 leading-relaxed">
+                  Regardez les deux vidéos de chaque candidat, encouragez avec un cœur (1 par personne) et partagez leur lien court.
+                </p>
+              )}
+            </div>
+            {publicVideos.length > 0 && (
+              <Link
+                to="/videos"
+                className="btn-tactile inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold uppercase tracking-wider rounded-[2px] border border-ucaep-brown/30 text-ucaep-brown hover:bg-ucaep-brown hover:text-ucaep-paper transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <span>Toute la galerie ({publicVideos.length})</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            )}
+          </div>
+
+          {videosLoading ? (
+            <div className="grid grid-cols-1 gap-5">
+              {[0, 1].map((idx) => (
+                <div
+                  key={idx}
+                  className="h-44 bg-white border border-ucaep-brown/12 rounded-[4px] animate-pulse"
+                />
+              ))}
+            </div>
+          ) : videosError ? (
+            <div className="p-5 bg-white border border-red-200 rounded-[4px] text-sm text-red-900">
+              {videosError}
+            </div>
+          ) : publicVideos.length === 0 ? (
+            <div className="px-5 py-4 bg-white border border-ucaep-brown/15 rounded-[4px] text-sm text-ucaep-ink/75">
+              Aucune vidéo publiée pour le moment.
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {publicVideos.slice(0, 4).map((item) => (
+                <CandidateVideoShowcaseCard
+                  key={item.registrationId}
+                  item={item}
+                  onItemUpdate={handlePublicVideoUpdate}
+                />
+              ))}
+
+              {publicVideos.length > 4 && (
+                <div className="pt-2 flex justify-center">
+                  <Link
+                    to="/videos"
+                    className="btn-tactile inline-flex items-center gap-2 px-6 py-3 text-xs font-semibold uppercase tracking-wider rounded-[2px] bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] whitespace-nowrap"
+                  >
+                    <span>
+                      Voir les {publicVideos.length} candidats en vidéo
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </Link>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* SECTION 2 : GUIDE DE LA PHASE ACTIVE */}
       <section
         id="comprendre-phase"
-        className="relative scroll-mt-20 py-16 lg:py-24 bg-[#FBF9F5] paper-grain border-b border-ucaep-brown/14 overflow-hidden"
+        className={`relative scroll-mt-20 ${
+          isPhase1 ? 'py-12 lg:py-16' : 'py-16 lg:py-24'
+        } bg-[#FBF9F5] paper-grain border-b border-ucaep-brown/14 overflow-hidden`}
       >
         <BrandPatternSurface
           variant="brown"
@@ -1296,40 +1353,44 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
                           {epreuve.formats}
                         </p>
 
-                        <EditorialExpandable isOpen={isExpanded}>
-                          <div className="pt-4 border-t border-ucaep-brown/12 space-y-3 text-sm text-ucaep-ink/84 leading-[1.75]">
-                            {epreuve.extraParagraphs.map((paragraph, pIdx) => (
-                              <p key={pIdx}>{paragraph}</p>
-                            ))}
-                          </div>
-                        </EditorialExpandable>
+                        {epreuve.extraParagraphs.length > 0 && (
+                          <>
+                            <EditorialExpandable isOpen={isExpanded}>
+                              <div className="pt-4 border-t border-ucaep-brown/12 space-y-3 text-sm text-ucaep-ink/84 leading-[1.75]">
+                                {epreuve.extraParagraphs.map((paragraph, pIdx) => (
+                                  <p key={pIdx}>{paragraph}</p>
+                                ))}
+                              </div>
+                            </EditorialExpandable>
 
-                        <div className="pt-2 border-t border-ucaep-brown/10">
-                          <button
-                            type="button"
-                            aria-expanded={isExpanded}
-                            onClick={() =>
-                              setExpandedEpreuves((prev) => ({
-                                ...prev,
-                                [epreuve.number]: !prev[epreuve.number],
-                              }))
-                            }
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-ucaep-brown hover:text-ucaep-gold transition-colors"
-                          >
-                            <span>
-                              {isExpanded
-                                ? 'Masquer les repères de préparation'
-                                : 'Lire les repères de préparation'}
-                            </span>
-                            <motion.span
-                              animate={{ rotate: isExpanded ? 180 : 0 }}
-                              transition={{ duration: 0.2, ease: EDITORIAL_EASE }}
-                              className="inline-flex"
-                            >
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            </motion.span>
-                          </button>
-                        </div>
+                            <div className="pt-2 border-t border-ucaep-brown/10">
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                onClick={() =>
+                                  setExpandedEpreuves((prev) => ({
+                                    ...prev,
+                                    [epreuve.number]: !prev[epreuve.number],
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1.5 text-xs font-semibold text-ucaep-brown hover:text-ucaep-gold transition-colors"
+                              >
+                                <span>
+                                  {isExpanded
+                                    ? 'Masquer les repères de préparation'
+                                    : 'Lire les repères de préparation'}
+                                </span>
+                                <motion.span
+                                  animate={{ rotate: isExpanded ? 180 : 0 }}
+                                  transition={{ duration: 0.2, ease: EDITORIAL_EASE }}
+                                  className="inline-flex"
+                                >
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                </motion.span>
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </article>
                     </ParallaxDepthCard>
                   );
@@ -1363,116 +1424,63 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
             )}
           </EditorialReveal>
 
-          {/* EXEMPLE DE TEXTE (ACTIF UNIQUEMENT LORSQUE « LA PLUME » SEULE EST ACTIVÉE ET RÉVÉLÉE) */}
+          {/* EXEMPLE DE TEXTE OPTIONNEL (REPLIÉ PAR DÉFAUT POUR ALLÉGER LA PHASE 1) */}
           {activePhase.id === 'phase-1' && activePhase.isRevealed && (
-            <div id="exemple-texte" className="scroll-mt-24">
-              <EditorialReveal className="space-y-6 pt-8 border-t border-ucaep-brown/14">
-              <div className="space-y-2 max-w-prose">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-gold">
-                  Exemple de texte · Épreuve 01 — « Je suis… »
-                </p>
-                <h3 className="font-serif text-2xl sm:text-3xl font-semibold text-ucaep-brown text-balance">
-                  Lire un texte personnel à haute voix : l&apos;exemple de Randolphe
-                </h3>
-                <p className="text-sm sm:text-base text-ucaep-ink/78 leading-relaxed">
-                  Pour voir concrètement comment une voix personnelle trouve son rythme avant de passer devant la caméra, parcourez cet extrait complet d&apos;autoportrait littéraire.
-                </p>
+            <div id="exemple-texte" className="scroll-mt-24 pt-6 border-t border-ucaep-brown/14">
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-ucaep-brown/15 rounded-sm px-5 py-4">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ucaep-gold">
+                    Exemple facultatif · Épreuve 01
+                  </p>
+                  <p className="font-serif text-lg font-semibold text-ucaep-brown">
+                    Voir l&apos;exemple d&apos;autoportrait littéraire ({PLUME_EXAMPLE_AUTHOR})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowPlumeExample((v) => !v)}
+                  aria-expanded={showPlumeExample}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-ucaep-brown/25 rounded-[2px] text-ucaep-brown hover:bg-ucaep-brown hover:text-ucaep-paper transition-colors whitespace-nowrap"
+                >
+                  <span>{showPlumeExample ? "Masquer l'exemple" : "Lire l'exemple"}</span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${showPlumeExample ? 'rotate-180' : ''}`}
+                  />
+                </button>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-                <ParallaxDepthCard offset={5} className="lg:col-span-7">
-                  <article className="bg-white border border-ucaep-brown/16 rounded-sm p-6 sm:p-10 space-y-6">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ucaep-brown/12 pb-4 text-xs text-ucaep-brown/70 tabular-nums">
-                      <span>Autoportrait littéraire · Texte d&apos;illustration</span>
-                      <span className="font-mono text-[11px] text-ucaep-green font-semibold">
-                        {PLUME_EXAMPLE_WORD_COUNT} mots · ~ 1 min 30 à l&apos;oral
-                      </span>
-                    </div>
-
-                    <div className="space-y-4 font-serif text-[16.5px] sm:text-[17.5px] leading-[1.82] text-ucaep-ink max-w-prose">
-                      {PLUME_EXAMPLE_STANZAS.map((stanza, idx) => {
-                        const isFirst = idx === 0;
-                        const isClosingStatement = idx === PLUME_EXAMPLE_STANZAS.length - 1;
-                        return (
-                          <p
-                            key={idx}
-                            className={`whitespace-pre-line ${
-                              isFirst
-                                ? 'first-letter:text-4xl sm:first-letter:text-5xl first-letter:font-serif first-letter:font-semibold first-letter:text-ucaep-brown first-letter:float-left first-letter:mr-2.5 first-letter:mt-1 first-letter:leading-none'
-                                : ''
-                            } ${
-                              isClosingStatement
-                                ? 'pt-2 font-bold text-ucaep-brown tracking-tight'
-                                : ''
-                            }`}
-                          >
-                            {stanza}
-                          </p>
-                        );
-                      })}
-                      <p className="pt-3 border-t border-ucaep-brown/12 font-sans text-xs font-semibold uppercase tracking-[0.18em] text-ucaep-brown/80">
-                        {PLUME_EXAMPLE_AUTHOR}
-                      </p>
-                    </div>
-                  </article>
-                </ParallaxDepthCard>
-
-                <ParallaxDepthCard offset={-4} delay={0.06} className="lg:col-span-5">
-                  <aside className="bg-[#F7E6C8]/32 border border-ucaep-brown/15 rounded-sm p-6 sm:p-7 space-y-5">
-                    <div className="space-y-1 border-b border-ucaep-brown/12 pb-3">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-ucaep-green">
-                        Repères de lecture
-                      </p>
-                      <h4 className="font-serif text-xl font-semibold text-ucaep-brown">
-                        Pourquoi ce texte fonctionne à l&apos;oral
-                      </h4>
-                    </div>
-
-                    <ol className="space-y-4 text-xs sm:text-sm text-ucaep-ink/85 leading-relaxed">
-                      <li className="space-y-1">
-                        <p className="font-semibold text-ucaep-brown">
-                          01. Un ancrage personnel concret
-                        </p>
-                        <p>
-                          Au lieu d&apos;une fiche d&apos;état civil, le texte s&apos;appuie sur des images vécues : un village, une lignée familiale et le fleuve Ouémé.
-                        </p>
-                      </li>
-                      <li className="space-y-1">
-                        <p className="font-semibold text-ucaep-brown">
-                          02. Des respirations pensées pour la voix
-                        </p>
-                        <p>
-                          L&apos;alternance entre phrases brèves, questions directes et allitérations laisse le temps de poser le souffle et le regard face caméra.
-                        </p>
-                      </li>
-                      <li className="space-y-1">
-                        <p className="font-semibold text-ucaep-brown">
-                          03. Inspiration uniquement, écriture personnelle exigée
-                        </p>
-                        <p>
-                          Cet extrait illustre le ton et la liberté de forme attendus pour « Je suis… ». Votre propre copie doit rester entièrement originale.
-                        </p>
-                      </li>
-                    </ol>
-
-                    <div className="pt-3 border-t border-ucaep-brown/12">
-                      <a
-                        href="#atelier-video"
-                        className="btn-tactile inline-flex items-center justify-center gap-2 w-full py-3 px-4 text-xs font-semibold uppercase tracking-wider rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16]"
+              <EditorialExpandable isOpen={showPlumeExample}>
+                <article className="mt-4 bg-white border border-ucaep-brown/16 rounded-sm p-6 sm:p-8 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-ucaep-brown/12 pb-3 text-xs text-ucaep-brown/70 tabular-nums">
+                    <span>Autoportrait littéraire · Texte d&apos;illustration</span>
+                    <span className="font-mono text-[11px] text-ucaep-green font-semibold">
+                      {PLUME_EXAMPLE_WORD_COUNT} mots · ~ 1 min 30 à l&apos;oral
+                    </span>
+                  </div>
+                  <div className="space-y-3.5 font-serif text-[16px] leading-[1.78] text-ucaep-ink max-w-prose">
+                    {PLUME_EXAMPLE_STANZAS.map((stanza, idx) => (
+                      <p
+                        key={idx}
+                        className={`whitespace-pre-line ${
+                          idx === PLUME_EXAMPLE_STANZAS.length - 1
+                            ? 'pt-2 font-bold text-ucaep-brown'
+                            : ''
+                        }`}
                       >
-                        <span>Chronométrer mon propre texte</span>
-                        <ArrowRight className="w-3.5 h-3.5" />
-                      </a>
-                    </div>
-                  </aside>
-                </ParallaxDepthCard>
-              </div>
-            </EditorialReveal>
+                        {stanza}
+                      </p>
+                    ))}
+                    <p className="pt-3 border-t border-ucaep-brown/12 font-sans text-xs font-semibold uppercase tracking-[0.18em] text-ucaep-brown/80">
+                      {PLUME_EXAMPLE_AUTHOR}
+                    </p>
+                  </div>
+                </article>
+              </EditorialExpandable>
             </div>
           )}
 
-          {/* ÉTAPES 3, 4 & 5 : CE QU'IL FAUT PRODUIRE, MÉTHODE ET PRÉPARATION */}
-          {activePhase.isRevealed && (
+          {/* ÉTAPES 3, 4 & 5 : UNIQUEMENT POUR PHASES 2 ET 3 */}
+          {!isPhase1 && activePhase.isRevealed && dossier.guideTabs.length > 0 && (
             <EditorialReveal className="space-y-6 pt-8 border-t border-ucaep-brown/14">
               <div className="space-y-2 max-w-prose">
                 <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
@@ -1573,72 +1581,82 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
             </EditorialReveal>
           )}
 
-          {/* ENGAGEMENTS D'ÉQUITÉ ET UTILITÉ DES RÈGLES */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-6 border-t border-ucaep-brown/14">
-            {dossier.equityRules.map((rule, idx) => {
-              const IconComp = idx === 0 ? Scale : idx === 1 ? ShieldCheck : Languages;
-              return (
-                <div
-                  key={rule.title}
-                  className="p-6 bg-ucaep-ivory/35 border border-ucaep-brown/14 rounded-sm space-y-2.5"
-                >
-                  <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-ucaep-brown/80">
-                    <IconComp className="w-3.5 h-3.5 text-ucaep-gold shrink-0" />
-                    <span>{rule.kicker}</span>
+          {/* ENGAGEMENTS D'ÉQUITÉ (PHASES 2 ET 3 UNIQUEMENT) */}
+          {!isPhase1 && dossier.equityRules.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 pt-6 border-t border-ucaep-brown/14">
+              {dossier.equityRules.map((rule, idx) => {
+                const IconComp = idx === 0 ? Scale : idx === 1 ? ShieldCheck : Languages;
+                return (
+                  <div
+                    key={rule.title}
+                    className="p-6 bg-ucaep-ivory/35 border border-ucaep-brown/14 rounded-sm space-y-2.5"
+                  >
+                    <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-ucaep-brown/80">
+                      <IconComp className="w-3.5 h-3.5 text-ucaep-gold shrink-0" />
+                      <span>{rule.kicker}</span>
+                    </div>
+                    <h4 className="font-serif text-lg font-semibold text-ucaep-brown">
+                      {rule.title}
+                    </h4>
+                    <p className="text-xs sm:text-sm text-ucaep-ink/82 leading-relaxed">
+                      {rule.description}
+                    </p>
                   </div>
-                  <h4 className="font-serif text-lg font-semibold text-ucaep-brown">
-                    {rule.title}
-                  </h4>
-                  <p className="text-xs sm:text-sm text-ucaep-ink/82 leading-relaxed">
-                    {rule.description}
-                  </p>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
 
-      {/* SECTION 2B : ATELIER PRATIQUE DU TEXTE À LA VIDÉO (5 MIN) */}
-      <section
-        id="atelier-video"
-        className="relative scroll-mt-20 py-16 lg:py-20 bg-[#F4EDE1] paper-grain border-b border-ucaep-brown/12 overflow-hidden"
-      >
-        <div className="max-w-6xl mx-auto px-5 sm:px-8 lg:px-12 space-y-8">
-          <div className="max-w-prose space-y-2">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-ucaep-green">
-              Étape 05 bis · Outil de préparation · Limite 05:00
-            </p>
-            <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-ucaep-brown text-balance">
-              {isPresentiel
-                ? 'Calibrer votre discours sous les 5 minutes'
-                : 'Tester votre temps de lecture avant d’enregistrer votre vidéo'}
-            </h2>
-            <p className="text-sm sm:text-base text-ucaep-ink/78 leading-relaxed">
-              Collez votre brouillon dans le simulateur ci-dessous pour vérifier si votre texte tient confortablement sous la barre des 5 minutes, puis cochez les préparatifs matériels.
-            </p>
+      {/* SECTION 2B : ATELIER PRATIQUE DU TEXTE À LA VIDÉO (PHASES 2 ET 3 UNIQUEMENT) */}
+      {!isPhase1 && (
+        <section
+          id="atelier-video"
+          className="relative scroll-mt-20 py-16 lg:py-20 bg-[#F4EDE1] paper-grain border-b border-ucaep-brown/12 overflow-hidden"
+        >
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 lg:px-12 space-y-8">
+            <div className="max-w-prose space-y-2">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-ucaep-green">
+                Étape 05 bis · Outil de préparation · Limite 05:00
+              </p>
+              <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-ucaep-brown text-balance">
+                {isPresentiel
+                  ? 'Calibrer votre discours sous les 5 minutes'
+                  : 'Tester votre temps de lecture avant d’enregistrer votre vidéo'}
+              </h2>
+              <p className="text-sm sm:text-base text-ucaep-ink/78 leading-relaxed">
+                Collez votre brouillon dans le simulateur ci-dessous pour vérifier si votre texte tient confortablement sous la barre des 5 minutes, puis cochez les préparatifs matériels.
+              </p>
+            </div>
+
+            <VideoPrepWorkshop isPresentiel={isPresentiel} />
           </div>
+        </section>
+      )}
 
-          <VideoPrepWorkshop isPresentiel={isPresentiel} />
-        </div>
-      </section>
-
-      {/* SECTION 3 : ÉTAPE 6 — VÉRIFIER AVANT L'ENVOI & BARÈME SUR 20 POINTS */}
+      {/* SECTION 3 : VÉRIFIER AVANT L'ENVOI & BARÈME SUR 20 POINTS */}
       <section
         id="consignes"
-        className="relative scroll-mt-20 py-16 lg:py-24 bg-ucaep-paper border-b border-ucaep-brown/12"
+        className={`relative scroll-mt-20 ${
+          isPhase1 ? 'py-12 lg:py-16' : 'py-16 lg:py-24'
+        } bg-ucaep-paper border-b border-ucaep-brown/12`}
       >
-        <div className="max-w-6xl mx-auto px-5 sm:px-8 lg:px-12 space-y-12">
+        <div className="max-w-6xl mx-auto px-5 sm:px-8 lg:px-12 space-y-10">
           <div className="max-w-prose space-y-2">
             <p className="text-[11px] font-semibold uppercase tracking-[0.22em] text-ucaep-green">
-              Étape 06 · Vérifier avant l’envoi &amp; barème
+              {isPhase1 ? 'Barème & vérifications' : 'Étape 06 · Vérifier avant l’envoi & barème'}
             </p>
-            <h2 className="font-serif text-3xl sm:text-4xl lg:text-5xl font-semibold text-ucaep-brown text-balance">
-              Règlement de phase et notation — {activePhase.title}
+            <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-ucaep-brown text-balance">
+              {isPhase1
+                ? `Barème sur 20 points — ${activePhase.title}`
+                : `Règlement de phase et notation — ${activePhase.title}`}
             </h2>
-            <p className="text-sm sm:text-base text-ucaep-ink/78 leading-relaxed">
-              Avant d&apos;envoyer votre dossier ou de passer sur scène, relisez les consignes officielles publiées par l&apos;équipe et consultez la grille exacte sur 20 points.
-            </p>
+            {!isPhase1 && (
+              <p className="text-sm sm:text-base text-ucaep-ink/78 leading-relaxed">
+                Avant d&apos;envoyer votre dossier ou de passer sur scène, relisez les consignes officielles publiées par l&apos;équipe et consultez la grille exacte sur 20 points.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
@@ -1832,7 +1850,7 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
             </div>
           ) : (
             <div className="p-6 sm:p-8 bg-white border border-ucaep-brown/18 rounded-[2px] space-y-6">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-ucaep-brown/12 pb-5">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
                     {activePhase.submissionsOpen
@@ -1852,39 +1870,41 @@ export function SinglePhasePage({ initialAnchor }: { initialAnchor?: string }) {
                 </Link>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs sm:text-sm">
-                <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
-                    01 · Identification
-                  </p>
-                  <p className="font-semibold text-ucaep-brown">Code UCAEP-2026-XXXX</p>
-                  <p className="text-xs text-ucaep-ink/75 leading-relaxed">
-                    Connectez-vous avec votre code d&apos;anonymat et votre e-mail d&apos;inscription.
-                  </p>
+              {!isPhase1 && (
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs sm:text-sm border-t border-ucaep-brown/12 pt-5">
+                  <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
+                      01 · Identification
+                    </p>
+                    <p className="font-semibold text-ucaep-brown">Code UCAEP-2026-XXXX</p>
+                    <p className="text-xs text-ucaep-ink/75 leading-relaxed">
+                      Connectez-vous avec votre code d&apos;anonymat et votre e-mail d&apos;inscription.
+                    </p>
+                  </div>
+                  <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
+                      02 · Épreuves écrites
+                    </p>
+                    <p className="font-semibold text-ucaep-brown">Texte 1 &amp; Texte 2</p>
+                    <p className="text-xs text-ucaep-ink/75 leading-relaxed">
+                      Rédigez ou collez vos deux textes en ligne et suivez la relecture du jury.
+                    </p>
+                  </div>
+                  <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
+                      03 · Vidéos face caméra
+                    </p>
+                    <p className="font-semibold text-ucaep-brown">
+                      2 vidéos directes (max 100 Mo)
+                    </p>
+                    <p className="text-xs text-ucaep-ink/75 leading-relaxed">
+                      {deadlineLabel
+                        ? `Clôture prévue le ${deadlineLabel}.`
+                        : 'Jusqu’à 5 minutes par épreuve vidéo, avec votre code candidat.'}
+                    </p>
+                  </div>
                 </div>
-                <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
-                    02 · Épreuves écrites
-                  </p>
-                  <p className="font-semibold text-ucaep-brown">Texte 1 &amp; Texte 2</p>
-                  <p className="text-xs text-ucaep-ink/75 leading-relaxed">
-                    Rédigez ou collez vos deux textes en ligne et suivez la relecture du jury.
-                  </p>
-                </div>
-                <div className="p-4 bg-ucaep-paper border border-ucaep-brown/12 rounded-[2px] space-y-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-ucaep-gold">
-                    03 · Vidéos face caméra
-                  </p>
-                  <p className="font-semibold text-ucaep-brown">
-                    2 vidéos directes (max 100 Mo)
-                  </p>
-                  <p className="text-xs text-ucaep-ink/75 leading-relaxed">
-                    {deadlineLabel
-                      ? `Clôture prévue le ${deadlineLabel}.`
-                      : 'Jusqu’à 5 minutes par épreuve vidéo, avec votre code candidat.'}
-                  </p>
-                </div>
-              </div>
+              )}
             </div>
           )}
         </div>
