@@ -194,6 +194,20 @@ export interface NewsArticle {
 
 export type PublicNewsArticle = Omit<NewsArticle, 'status'>;
 
+export type CompetitionPhaseId = 'phase-1' | 'phase-2' | 'phase-3';
+
+export type CandidateAdmissionDecision = 'active' | 'admitted' | 'eliminated';
+
+export interface CandidateProgressionRecord {
+  registrationId: string;
+  currentPhaseId: CompetitionPhaseId;
+  decision: CandidateAdmissionDecision;
+  score?: string;
+  recommendation?: string;
+  decidedAt?: string;
+  updatedAt: string;
+}
+
 export interface RegistrationPayload {
   firstName: string;
   lastName: string;
@@ -216,6 +230,7 @@ export interface RegistrationRecord extends RegistrationPayload {
   createdAt: string;
   syncedToGoogleSheets: boolean;
   syncTarget: 'google_apps_script' | 'google_forms' | 'local_archive';
+  progression?: CandidateProgressionRecord;
 }
 
 export interface ContactPayload {

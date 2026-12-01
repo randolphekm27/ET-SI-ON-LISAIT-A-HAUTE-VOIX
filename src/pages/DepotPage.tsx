@@ -133,6 +133,7 @@ export function DepotPage() {
   const workspaceRef = useRef<HTMLDivElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<DepotWorkspaceTab>('depot');
+  const [candidateAccessRevoked, setCandidateAccessRevoked] = useState(false);
   const [expandedAnnouncementId, setExpandedAnnouncementId] = useState<string | null>(
     null,
   );
@@ -393,24 +394,26 @@ export function DepotPage() {
         />
 
         <div className="relative z-10 max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
-          {/* 4 étapes synthétiques */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-            {steps.map((item, idx) => (
-              <EditorialReveal key={item.num} delay={idx * 0.04} y={10}>
-                <div className="art-card h-full p-4 bg-white border border-ucaep-brown/14 rounded-[2px] space-y-1.5">
-                  <span className="font-mono text-[11px] font-semibold text-ucaep-gold tabular-nums">
-                    {item.num}
-                  </span>
-                  <h2 className="font-serif text-lg font-semibold text-ucaep-brown">
-                    {item.verb}
-                  </h2>
-                  <p className="text-xs text-ucaep-ink/78 leading-relaxed">
-                    {item.detail}
-                  </p>
-                </div>
-              </EditorialReveal>
-            ))}
-          </div>
+          {/* 4 étapes synthétiques (masquées si l'accès au dépôt est clôturé) */}
+          {!candidateAccessRevoked && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {steps.map((item, idx) => (
+                <EditorialReveal key={item.num} delay={idx * 0.04} y={10}>
+                  <div className="art-card h-full p-4 bg-white border border-ucaep-brown/14 rounded-[2px] space-y-1.5">
+                    <span className="font-mono text-[11px] font-semibold text-ucaep-gold tabular-nums">
+                      {item.num}
+                    </span>
+                    <h2 className="font-serif text-lg font-semibold text-ucaep-brown">
+                      {item.verb}
+                    </h2>
+                    <p className="text-xs text-ucaep-ink/78 leading-relaxed">
+                      {item.detail}
+                    </p>
+                  </div>
+                </EditorialReveal>
+              ))}
+            </div>
+          )}
 
           {/* Barre d'onglets du portail candidat */}
           <div
@@ -429,7 +432,11 @@ export function DepotPage() {
                     : 'text-ucaep-brown hover:bg-ucaep-paper'
                 }`}
               >
-                <span>Dépôt des productions</span>
+                <span>
+                  {candidateAccessRevoked
+                    ? 'Mon dossier · Résultat'
+                    : 'Dépôt des productions'}
+                </span>
               </button>
 
               <button
@@ -480,11 +487,16 @@ export function DepotPage() {
                 <DepotSubmissionPanel
                   lockedPhaseId={isSinglePage ? siteConfig.activePhaseId : undefined}
                   hideRegistrationHint={isSinglePage}
+                  onAccessRevokedChange={(revoked) =>
+                    setCandidateAccessRevoked(revoked)
+                  }
                 />
 
-                <VideoPrepWorkshop
-                  isPresentiel={currentPhase?.format === 'En présentiel'}
-                />
+                {!candidateAccessRevoked && (
+                  <VideoPrepWorkshop
+                    isPresentiel={currentPhase?.format === 'En présentiel'}
+                  />
+                )}
               </div>
 
               {/* Colonne latérale sticky : Outils & Notes importantes */}
@@ -621,26 +633,54 @@ export function DepotPage() {
                   </div>
                 )}
 
-                {/* Carte d'appel directe à l'assistance */}
-                <div className="p-5 bg-[#171412] text-[#FBF9F5] border border-ucaep-gold/30 rounded-[2px] space-y-3">
-                  <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-ucaep-gold">
-                    Assistance directe
-                  </p>
-                  <h2 className="font-serif text-xl font-semibold leading-snug">
-                    Un blocage pendant votre dépôt ?
-                  </h2>
-                  <p className="text-xs text-[#FBF9F5]/80 leading-relaxed">
-                    Vidéo trop lourde, échec d&apos;envoi de la Vidéo 1 ou Vidéo 2, ou code UCAEP introuvable : signalez votre difficulté directement ici à l&apos;équipe organisatrice.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => switchToTab('support')}
-                    className="inline-flex w-full items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-[2px] bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Signaler une difficulté</span>
-                  </button>
-                </div>
+                {/* Carte d'appel directe à l'assistance ou navigation visiteur */}
+                {candidateAccessRevoked ? (
+                  <div className="p-5 bg-[#171412] text-[#FBF9F5] border border-ucaep-gold/30 rounded-[2px] space-y-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-ucaep-gold">
+                      Espace visiteur · Accès libre
+                    </p>
+                    <h2 className="font-serif text-xl font-semibold leading-snug">
+                      Explorer les autres rubriques du site
+                    </h2>
+                    <p className="text-xs text-[#FBF9F5]/80 leading-relaxed">
+                      L&apos;espace de dépôt est clôturé pour ce dossier. Retrouvez librement le déroulement du concours, les annonces officielles et l&apos;actualité du campus.
+                    </p>
+                    <div className="flex flex-col gap-2 pt-1 text-xs font-semibold">
+                      <Link
+                        to="/"
+                        className="px-3.5 py-2 rounded-[2px] bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] text-center transition-colors"
+                      >
+                        Retour à l&apos;accueil
+                      </Link>
+                      <Link
+                        to="/parcours"
+                        className="px-3.5 py-2 rounded-[2px] border border-white/20 text-[#F7E6C8] hover:border-ucaep-gold text-center transition-colors"
+                      >
+                        Consulter le parcours →
+                      </Link>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="p-5 bg-[#171412] text-[#FBF9F5] border border-ucaep-gold/30 rounded-[2px] space-y-3">
+                    <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-ucaep-gold">
+                      Assistance directe
+                    </p>
+                    <h2 className="font-serif text-xl font-semibold leading-snug">
+                      Un blocage pendant votre dépôt ?
+                    </h2>
+                    <p className="text-xs text-[#FBF9F5]/80 leading-relaxed">
+                      Vidéo trop lourde, échec d&apos;envoi de la Vidéo 1 ou Vidéo 2, ou code UCAEP introuvable : signalez votre difficulté directement ici à l&apos;équipe organisatrice.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => switchToTab('support')}
+                      className="inline-flex w-full items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-[2px] bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Signaler une difficulté</span>
+                    </button>
+                  </div>
+                )}
               </aside>
             </div>
           )}

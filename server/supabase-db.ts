@@ -3,7 +3,10 @@ import { getCleanDatabaseUrl } from '../src/db/index.ts';
 import { getSupabaseAdmin, isSupabaseAdminConfigured } from './supabase-admin.ts';
 import type {
   Announcement,
+  CandidateAdmissionDecision,
+  CandidateProgressionRecord,
   CompetitionPhase,
+  CompetitionPhaseId,
   ContactMessageRecord,
   ContactPayload,
   DepotResourceItem,
@@ -26,6 +29,7 @@ export interface SupabaseStoreSnapshot {
   news: NewsArticle[];
   registrations: RegistrationRecord[];
   contacts: ContactMessageRecord[];
+  candidateProgressions: Record<string, CandidateProgressionRecord>;
   settings: {
     googleAppsScriptUrl: string;
     googleFormActionUrl: string;
@@ -172,6 +176,81 @@ export function parseSiteDisplayValue(raw: unknown): SiteDisplayConfig {
   const depotResources =
     parsedResources !== undefined ? parsedResources : DEFAULT_DEPOT_RESOURCES;
   return { mode, activePhaseId, customNotice, externalForms, depotResources };
+}
+
+const VALID_PHASE_IDS: CompetitionPhaseId[] = ['phase-1', 'phase-2', 'phase-3'];
+const VALID_DECISIONS: CandidateAdmissionDecision[] = [
+  'active',
+  'admitted',
+  'eliminated',
+];
+
+export function normalizeCandidateProgressionEntry(
+  registrationId: string,
+  raw: unknown,
+): CandidateProgressionRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const currentPhaseId: CompetitionPhaseId = VALID_PHASE_IDS.includes(
+    rec.currentPhaseId as CompetitionPhaseId,
+  )
+    ? (rec.currentPhaseId as CompetitionPhaseId)
+    : 'phase-1';
+  const decision: CandidateAdmissionDecision = VALID_DECISIONS.includes(
+    rec.decision as CandidateAdmissionDecision,
+  )
+    ? (rec.decision as CandidateAdmissionDecision)
+    : 'active';
+  const score =
+    typeof rec.score === 'string' && rec.score.trim()
+      ? rec.score.trim().slice(0, 40)
+      : undefined;
+  const recommendation =
+    typeof rec.recommendation === 'string' && rec.recommendation.trim()
+      ? rec.recommendation.trim().slice(0, 1500)
+      : undefined;
+  const decidedAt =
+    typeof rec.decidedAt === 'string' && rec.decidedAt.trim()
+      ? rec.decidedAt.trim()
+      : undefined;
+  const updatedAt =
+    typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+      ? rec.updatedAt.trim()
+      : new Date().toISOString();
+
+  return {
+    registrationId,
+    currentPhaseId,
+    decision,
+    ...(score ? { score } : {}),
+    ...(recommendation ? { recommendation } : {}),
+    ...(decidedAt ? { decidedAt } : {}),
+    updatedAt,
+  };
+}
+
+export function normalizeCandidateProgressionsMap(
+  raw: unknown,
+): Record<string, CandidateProgressionRecord> {
+  let obj: unknown = raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      obj = null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out: Record<string, CandidateProgressionRecord> = {};
+  for (const [regId, val] of Object.entries(obj as Record<string, unknown>)) {
+    const cleanId = regId.trim();
+    if (!cleanId) continue;
+    const normalized = normalizeCandidateProgressionEntry(cleanId, val);
+    if (normalized) {
+      out[cleanId] = normalized;
+    }
+  }
+  return out;
 }
 
 export interface DbPhaseRowLike {
@@ -560,10 +639,13 @@ export async function readStoreViaSupabaseRest(defaults: {
 
   const settingsMap = new Map<string, string>();
   let rawSiteDisplay: unknown = null;
+  let rawProgressions: unknown = null;
   for (const row of sRes.data || []) {
     const val = row.value;
     if (String(row.key) === 'siteDisplay') {
       rawSiteDisplay = val;
+    } else if (String(row.key) === 'candidateProgressions') {
+      rawProgressions = val;
     }
     settingsMap.set(
       String(row.key),
@@ -575,15 +657,19 @@ export async function readStoreViaSupabaseRest(defaults: {
     );
   }
 
+  const candidateProgressions = normalizeCandidateProgressionsMap(rawProgressions);
+
   return {
     phases: (pRes.data || []).map(mapPhaseFromRest),
     announcements: (aRes.data || []).map(mapAnnouncementFromRest),
     news: (nRes.data || []).map(mapNewsFromRest),
     registrations: (rRes.data || []).map((r) => {
       const mapped = mapRegistrationFromRest(r);
+      const progression = candidateProgressions[mapped.id];
       return {
         ...mapped,
         createdAt: String(mapped.createdAt),
+        ...(progression ? { progression } : {}),
       };
     }),
     contacts: (cRes.data || []).map((c) => ({
@@ -595,6 +681,7 @@ export async function readStoreViaSupabaseRest(defaults: {
       status: normalizeContactStatusFromDb(c.status),
       createdAt: String(c.created_at),
     })),
+    candidateProgressions,
     settings: {
       googleAppsScriptUrl:
         settingsMap.get('googleAppsScriptUrl') ||
@@ -937,6 +1024,62 @@ export async function updateSiteDisplayViaSupabaseRest(
     throw new Error(error.message);
   }
   return normalized;
+}
+
+export async function readCandidateProgressionsViaSupabaseRest(): Promise<
+  Record<string, CandidateProgressionRecord>
+> {
+  const admin = getSupabaseAdmin();
+  const { data, error } = await admin
+    .from('site_settings')
+    .select('value')
+    .eq('key', 'candidateProgressions')
+    .maybeSingle();
+  if (error) {
+    throw new Error(error.message);
+  }
+  return normalizeCandidateProgressionsMap(data?.value);
+}
+
+export async function saveCandidateProgressionsViaSupabaseRest(
+  map: Record<string, CandidateProgressionRecord>,
+): Promise<Record<string, CandidateProgressionRecord>> {
+  const normalized = normalizeCandidateProgressionsMap(map);
+  const admin = getSupabaseAdmin();
+  const { error } = await admin.from('site_settings').upsert(
+    {
+      key: 'candidateProgressions',
+      value: normalized,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'key' },
+  );
+  if (error) {
+    throw new Error(error.message);
+  }
+  return normalized;
+}
+
+export async function deleteRegistrationViaSupabaseRest(
+  registrationId: string,
+): Promise<boolean> {
+  const admin = getSupabaseAdmin();
+  await admin
+    .from('submissions')
+    .delete()
+    .eq('registration_id', registrationId)
+    .then(() => undefined);
+
+  const { data, error } = await admin
+    .from('registrations')
+    .delete()
+    .eq('id', registrationId)
+    .select('id');
+
+  if (error) {
+    throw new Error(error.message);
+  }
+  return Array.isArray(data) && data.length > 0;
 }
 
 export async function saveRegistrationViaSupabaseRest(

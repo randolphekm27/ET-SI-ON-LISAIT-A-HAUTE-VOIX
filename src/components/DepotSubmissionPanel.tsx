@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { fetchApiJson } from '../lib/api';
+import { CandidateDecisionBanner } from './CandidateDecisionBanner';
 import { CandidateProgressCard } from './CandidateProgressCard';
 import {
   getCandidateSession,
@@ -46,6 +47,7 @@ import {
   uploadFileToSignedStorageUrl,
 } from '../lib/supabase';
 import type {
+  CandidateProgressionRecord,
   CandidateSubmissionSummary,
   PublicVideoSlotSummary,
   SubmissionPublicPhaseStatus,
@@ -60,6 +62,8 @@ interface StatusResponse {
     department: string;
     studyLevel: string;
   };
+  progression: CandidateProgressionRecord;
+  accessRevoked: boolean;
   phases: SubmissionPublicPhaseStatus[];
 }
 
@@ -102,6 +106,11 @@ interface DepotSubmissionPanelProps {
   lockedPhaseId?: string;
   /** Masque le lien vers /inscription lorsque les inscriptions sont clôturées en mode phase unique */
   hideRegistrationHint?: boolean;
+  /** Notifie la page parente si l'accès au dépôt est révoqué (candidat non admis) */
+  onAccessRevokedChange?: (
+    revoked: boolean,
+    progression?: CandidateProgressionRecord | null,
+  ) => void;
 }
 
 const DEFAULT_COMPRESSOR_URL =
@@ -120,6 +129,7 @@ function isSafeHttpLink(raw?: string | null): boolean {
 export function DepotSubmissionPanel({
   lockedPhaseId,
   hideRegistrationHint = false,
+  onAccessRevokedChange,
 }: DepotSubmissionPanelProps) {
   const [searchParams] = useSearchParams();
   const { activePhase, siteConfig } = useSiteConfig();
@@ -262,7 +272,11 @@ export function DepotSubmissionPanel({
         email: cleanEmail,
       }),
     });
+    const isRevoked = Boolean(
+      res.accessRevoked || res.progression?.decision === 'eliminated',
+    );
     setSessionData(res);
+    onAccessRevokedChange?.(isRevoked, res.progression ?? null);
     setReferenceCode(res.candidate.referenceCode);
     setEmail(cleanEmail);
     saveCandidateSession({
@@ -276,8 +290,19 @@ export function DepotSubmissionPanel({
     });
     const targetPhaseId = lockedPhaseId || selectedPhaseId;
     const matchedPhase = res.phases.find((p) => p.id === targetPhaseId);
+    const promotedPhase =
+      !isRevoked && res.progression?.decision === 'admitted'
+        ? res.phases.find((p) => p.id === res.progression.currentPhaseId)
+        : null;
     if (lockedPhaseId) {
       setSelectedPhaseId(lockedPhaseId);
+    } else if (
+      promotedPhase &&
+      (promotedPhase.acceptingNow ||
+        promotedPhase.existingSubmission ||
+        promotedPhase.id === 'phase-3')
+    ) {
+      setSelectedPhaseId(promotedPhase.id);
     } else if (!selectedPhaseId || !matchedPhase) {
       const firstOpen = res.phases.find((p) => p.acceptingNow) || res.phases[0];
       if (firstOpen) setSelectedPhaseId(firstOpen.id);
@@ -353,7 +378,15 @@ export function DepotSubmissionPanel({
   }
 
   async function handleSubmitVideoSlot(slot: 1 | 2) {
-    if (!sessionData || !selectedPhase || !selectedPhase.acceptingNow) return;
+    if (
+      !sessionData ||
+      sessionData.accessRevoked ||
+      sessionData.progression?.decision === 'eliminated' ||
+      !selectedPhase ||
+      !selectedPhase.acceptingNow
+    ) {
+      return;
+    }
 
     const existingVideo =
       slot === 1
@@ -475,7 +508,15 @@ export function DepotSubmissionPanel({
 
   async function handleSubmitTextSlot(slot: 1 | 2, e: FormEvent) {
     e.preventDefault();
-    if (!sessionData || !selectedPhase || !selectedPhase.acceptingNow) return;
+    if (
+      !sessionData ||
+      sessionData.accessRevoked ||
+      sessionData.progression?.decision === 'eliminated' ||
+      !selectedPhase ||
+      !selectedPhase.acceptingNow
+    ) {
+      return;
+    }
 
     const rawDraft = slot === 1 ? text1Draft : text2Draft;
     const cleanText = rawDraft.trim();
@@ -559,6 +600,11 @@ export function DepotSubmissionPanel({
       setTimeout(() => setCopiedRef(false), 2200);
     }
   }
+
+  const accessRevoked = Boolean(
+    sessionData?.accessRevoked ||
+      sessionData?.progression?.decision === 'eliminated',
+  );
 
   const slotLabels =
     selectedPhase && selectedPhase.isRevealed
@@ -1347,24 +1393,37 @@ export function DepotSubmissionPanel({
                   {sessionData.candidate.department} ({sessionData.candidate.studyLevel})
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSessionData(null);
-                  setSelectedVideo1(null);
-                  setSelectedVideo2(null);
-                  setText1Draft('');
-                  setText2Draft('');
-                  setVideo1SubmitError('');
-                  setVideo2SubmitError('');
-                }}
-                className="text-xs font-medium text-ucaep-brown hover:text-ucaep-gold underline self-start sm:self-center"
-              >
-                Changer de dossier
-              </button>
+              {!accessRevoked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionData(null);
+                    onAccessRevokedChange?.(false, null);
+                    setSelectedVideo1(null);
+                    setSelectedVideo2(null);
+                    setText1Draft('');
+                    setText2Draft('');
+                    setVideo1SubmitError('');
+                    setVideo2SubmitError('');
+                  }}
+                  className="text-xs font-medium text-ucaep-brown hover:text-ucaep-gold underline self-start sm:self-center"
+                >
+                  Changer de dossier
+                </button>
+              )}
             </div>
 
-            {selectedPhase && (
+            {/* BANDEAU OFFICIEL : ADMISSION / NON-ADMISSION + NOTE + RECOMMANDATIONS */}
+            {sessionData.progression && (
+              <CandidateDecisionBanner
+                candidateName={`${sessionData.candidate.firstName} ${sessionData.candidate.lastName}`.trim()}
+                referenceCode={sessionData.candidate.referenceCode}
+                progression={sessionData.progression}
+                phases={sessionData.phases}
+              />
+            )}
+
+            {!accessRevoked && selectedPhase && (
               <CandidateProgressCard
                 referenceCode={sessionData.candidate.referenceCode}
                 phaseNumber={selectedPhase.number}
@@ -1387,8 +1446,8 @@ export function DepotSubmissionPanel({
               />
             )}
 
-            {/* SÉLECTION DE PHASE (masquée si lockedPhaseId est défini) */}
-            {!lockedPhaseId && (
+            {/* SÉLECTION DE PHASE (masquée si lockedPhaseId est défini ou accès clôturé) */}
+            {!accessRevoked && !lockedPhaseId && (
               <div className="space-y-3">
                 <p className="text-xs font-semibold uppercase tracking-[0.2em] text-ucaep-brown/80">
                   Étape 02 · Choisissez la phase concernée
@@ -1479,7 +1538,7 @@ export function DepotSubmissionPanel({
             )}
 
             {/* ÉTAPE 3 : DÉPÔT UNIFIÉ POUR LA PHASE SÉLECTIONNÉE (TEXTE 1/2 + VIDÉO 1/2) */}
-            {selectedPhase && (
+            {!accessRevoked && selectedPhase && (
               <div className="space-y-8">
                 {!lockedPhaseId && selectedPhase.isRevealed && selectedPhase.testDetails && (
                   <div className="p-5 bg-ucaep-linen/70 border border-ucaep-brown/15 rounded-[2px] space-y-2">

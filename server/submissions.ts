@@ -22,6 +22,7 @@ import {
   type DualTextSubmissionPayload,
 } from '../src/lib/submissions-config.ts';
 import {
+  getCandidateProgressionForRegistration,
   getLocalDataDir,
   readJsonStore,
   withJsonStoreLock,
@@ -56,6 +57,7 @@ import type {
   AdminSubmissionAccess,
   AdminSubmissionItem,
   AdminVideoSlotAccess,
+  CandidateProgressionRecord,
   CandidateSubmissionSummary,
   PublicVideoSlotSummary,
   SubmissionKind,
@@ -546,33 +548,49 @@ export async function getCandidateSubmissionStatus(input: {
     department: string;
     studyLevel: string;
   };
+  progression: CandidateProgressionRecord;
+  accessRevoked: boolean;
   phases: SubmissionPublicPhaseStatus[];
 }> {
   await assertDatabaseReady();
   const candidate = await verifyCandidateCredentials(input.referenceCode, input.email);
 
-  const [phaseRows, submissionRows] = await withDbMode<[DbPhaseRowLike[], DbSubmissionRowLike[]]>({
-    pg: () =>
-      Promise.all([
-        db.select().from(phasesTable).orderBy(asc(phasesTable.sortOrder)),
-        db
-          .select()
-          .from(submissionsTable)
-          .where(eq(submissionsTable.registrationId, candidate.id)),
-      ]),
-    rest: () =>
-      Promise.all([
-        listPhasesViaSupabaseRest(),
-        getCandidateSubmissionsViaSupabaseRest(candidate.id),
-      ]),
-    local: async () => {
-      const store = await readJsonStore();
-      return [
-        store.phases.map((p, idx) => toDbPhaseLikeFromLocal(p, idx)),
-        (store.submissions || []).filter((s) => s.registrationId === candidate.id),
-      ];
-    },
-  });
+  const [phaseRows, submissionRows, storedProgression] = await Promise.all([
+    withDbMode<[DbPhaseRowLike[], DbSubmissionRowLike[]]>({
+      pg: () =>
+        Promise.all([
+          db.select().from(phasesTable).orderBy(asc(phasesTable.sortOrder)),
+          db
+            .select()
+            .from(submissionsTable)
+            .where(eq(submissionsTable.registrationId, candidate.id)),
+        ]),
+      rest: () =>
+        Promise.all([
+          listPhasesViaSupabaseRest(),
+          getCandidateSubmissionsViaSupabaseRest(candidate.id),
+        ]),
+      local: async () => {
+        const store = await readJsonStore();
+        return [
+          store.phases.map((p, idx) => toDbPhaseLikeFromLocal(p, idx)),
+          (store.submissions || []).filter((s) => s.registrationId === candidate.id),
+        ];
+      },
+    }),
+    getCandidateProgressionForRegistration(candidate.id),
+  ]).then(([[phases, subs], prog]) => [phases, subs, prog] as const);
+
+  const progression: CandidateProgressionRecord = storedProgression || {
+    registrationId: candidate.id,
+    currentPhaseId: 'phase-1',
+    decision: 'active',
+    updatedAt:
+      candidate.createdAt instanceof Date
+        ? candidate.createdAt.toISOString()
+        : String(candidate.createdAt || new Date().toISOString()),
+  };
+  const accessRevoked = progression.decision === 'eliminated';
 
   const byPhase = new Map<string, DbSubmissionRowLike>(
     submissionRows.map((s) => [s.phaseId, s]),
@@ -589,14 +607,16 @@ export async function getCandidateSubmissionStatus(input: {
       format: phase.format,
       statusLabel: phase.statusLabel,
       isRevealed: phase.isRevealed,
-      submissionsOpen: Boolean(phase.submissionsOpen),
+      submissionsOpen: accessRevoked ? false : Boolean(phase.submissionsOpen),
       submissionDeadline: phase.submissionDeadline
         ? phase.submissionDeadline instanceof Date
           ? phase.submissionDeadline.toISOString()
           : String(phase.submissionDeadline)
         : null,
-      acceptingNow: acceptance.acceptingNow,
-      closedReason: acceptance.closedReason,
+      acceptingNow: accessRevoked ? false : acceptance.acceptingNow,
+      closedReason: accessRevoked
+        ? 'Votre parcours n’a pas été retenu pour la phase suivante : l’espace de dépôt n’est plus accessible.'
+        : acceptance.closedReason,
       testDetails: phase.isRevealed ? phase.testDetails || null : null,
       externalForm: null,
       existingSubmission: existing ? mapCandidateSubmissionSummary(existing) : null,
@@ -611,6 +631,8 @@ export async function getCandidateSubmissionStatus(input: {
       department: candidate.department,
       studyLevel: candidate.studyLevel,
     },
+    progression,
+    accessRevoked,
     phases: phaseStatuses,
   };
 }
@@ -688,6 +710,14 @@ export async function initCandidateSubmission(input: {
 }> {
   await assertDatabaseReady();
   const candidate = await verifyCandidateCredentials(input.referenceCode, input.email);
+
+  const progression = await getCandidateProgressionForRegistration(candidate.id);
+  if (progression?.decision === 'eliminated') {
+    throw new SubmissionHttpError(
+      403,
+      'Votre candidature n’a pas été retenue pour la phase suivante : l’accès à l’espace de dépôt est clôturé.',
+    );
+  }
 
   const phase = await getPhaseForSubmission(input.phaseId);
   if (!phase) {
@@ -982,6 +1012,14 @@ export async function completeCandidateSubmission(input: {
 }): Promise<CandidateSubmissionSummary> {
   await assertDatabaseReady();
   const candidate = await verifyCandidateCredentials(input.referenceCode, input.email);
+
+  const progression = await getCandidateProgressionForRegistration(candidate.id);
+  if (progression?.decision === 'eliminated') {
+    throw new SubmissionHttpError(
+      403,
+      'Votre candidature n’a pas été retenue pour la phase suivante : l’accès à l’espace de dépôt est clôturé.',
+    );
+  }
 
   const phase = await getPhaseForSubmission(input.phaseId);
   if (!phase) {
@@ -1783,6 +1821,36 @@ export async function purgeAdminSubmissionVideo(
     status: saved.status,
     organizerNote: saved.organizerNote,
   };
+}
+
+export async function deleteAllStoredFilesForCandidate(
+  registrationId: string,
+): Promise<void> {
+  await assertDatabaseReady().catch(() => {});
+  const rows = await withDbMode<DbSubmissionRowLike[]>({
+    pg: () =>
+      db
+        .select()
+        .from(submissionsTable)
+        .where(eq(submissionsTable.registrationId, registrationId)),
+    rest: () => getCandidateSubmissionsViaSupabaseRest(registrationId),
+    local: async () => {
+      const store = await readJsonStore();
+      return (store.submissions || []).filter((s) => s.registrationId === registrationId);
+    },
+  }).catch(() => []);
+
+  const paths = new Set<string>();
+  for (const row of rows) {
+    if (row.storagePath) paths.add(row.storagePath);
+    const bundle = extractSubmissionBundle(row);
+    if (bundle.video1?.storagePath) paths.add(bundle.video1.storagePath);
+    if (bundle.video2?.storagePath) paths.add(bundle.video2.storagePath);
+  }
+
+  for (const p of paths) {
+    await deleteStoredFileIfExists(p);
+  }
 }
 
 export function isSubmissionHttpError(err: unknown): err is SubmissionHttpError {

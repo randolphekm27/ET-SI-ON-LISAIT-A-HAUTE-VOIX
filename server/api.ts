@@ -5,6 +5,7 @@ import { isSupabaseAdminConfigured } from './supabase-admin.ts';
 import {
   createAnnouncementRecord,
   createNewsRecord,
+  deleteRegistrationRecord,
   isAnnouncementPublic,
   isSafeHttpUrl,
   readStore,
@@ -15,6 +16,7 @@ import {
   saveContactMessage,
   saveRegistration,
   updateAnnouncementRecord,
+  updateCandidateProgressionRecord,
   updateContactStatusRecord,
   updateNewsRecord,
   updatePhaseRecord,
@@ -24,6 +26,7 @@ import {
 } from './store.ts';
 import {
   completeCandidateSubmission,
+  deleteAllStoredFilesForCandidate,
   enforceSubmissionRateLimit,
   getAdminSubmissionAccess,
   getCandidateSubmissionStatus,
@@ -37,6 +40,8 @@ import {
   updateAdminSubmissionReview,
 } from './submissions.ts';
 import type {
+  CandidateAdmissionDecision,
+  CompetitionPhaseId,
   DepotResourceItem,
   DepotResourceKind,
   MediaAssetKey,
@@ -1277,6 +1282,117 @@ export function registerApiRoutes(app: express.Express) {
       const err = error as Error;
       res.status(500).json({
         error: err.message || 'Impossible de mettre à jour le statut du message.',
+      });
+    }
+  });
+
+  // Organizer CMS: Update Candidate Phase Progression, Admission Decision, Score & Recommendations
+  app.patch(
+    '/api/admin/registrations/:id/progression',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const registrationId = String(req.params.id || '').trim();
+        if (!registrationId) {
+          res.status(400).json({ error: 'Identifiant candidat manquant.' });
+          return;
+        }
+
+        const body = (req.body || {}) as {
+          currentPhaseId?: unknown;
+          decision?: unknown;
+          score?: unknown;
+          recommendation?: unknown;
+        };
+
+        let currentPhaseId: CompetitionPhaseId | undefined;
+        if (body.currentPhaseId !== undefined) {
+          if (
+            typeof body.currentPhaseId !== 'string' ||
+            !['phase-1', 'phase-2', 'phase-3'].includes(body.currentPhaseId)
+          ) {
+            res.status(400).json({ error: 'Phase de progression invalide.' });
+            return;
+          }
+          currentPhaseId = body.currentPhaseId as CompetitionPhaseId;
+        }
+
+        let decision: CandidateAdmissionDecision | undefined;
+        if (body.decision !== undefined) {
+          if (
+            typeof body.decision !== 'string' ||
+            !['active', 'admitted', 'eliminated'].includes(body.decision)
+          ) {
+            res.status(400).json({ error: 'Décision d’admission invalide.' });
+            return;
+          }
+          decision = body.decision as CandidateAdmissionDecision;
+        }
+
+        let score: string | undefined;
+        if (body.score !== undefined) {
+          if (typeof body.score !== 'string') {
+            res.status(400).json({ error: 'Format de note invalide.' });
+            return;
+          }
+          score = body.score.trim().slice(0, 40);
+        }
+
+        let recommendation: string | undefined;
+        if (body.recommendation !== undefined) {
+          if (typeof body.recommendation !== 'string') {
+            res.status(400).json({ error: 'Format de recommandation invalide.' });
+            return;
+          }
+          recommendation = body.recommendation.trim().slice(0, 1500);
+        }
+
+        const progression = await updateCandidateProgressionRecord(registrationId, {
+          currentPhaseId,
+          decision,
+          score,
+          recommendation,
+        });
+
+        if (!progression) {
+          res.status(404).json({ error: 'Candidat inscrit introuvable.' });
+          return;
+        }
+
+        res.json({ ok: true, progression });
+      } catch (error) {
+        const err = error as Error;
+        res.status(500).json({
+          error:
+            err.message ||
+            'Impossible de mettre à jour la progression du candidat.',
+        });
+      }
+    },
+  );
+
+  // Organizer CMS: Permanently delete a candidate registration and its uploaded files
+  app.delete('/api/admin/registrations/:id', requireAdmin, async (req, res) => {
+    try {
+      const registrationId = String(req.params.id || '').trim();
+      if (!registrationId) {
+        res.status(400).json({ error: 'Identifiant candidat manquant.' });
+        return;
+      }
+
+      await deleteAllStoredFilesForCandidate(registrationId).catch(() => {});
+      const deleted = await deleteRegistrationRecord(registrationId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Candidat inscrit introuvable.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (error) {
+      const err = error as Error;
+      res.status(500).json({
+        error:
+          err.message ||
+          "Impossible de supprimer définitivement l'inscription.",
       });
     }
   });

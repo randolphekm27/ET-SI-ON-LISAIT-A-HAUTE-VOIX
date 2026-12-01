@@ -23,15 +23,19 @@ import {
 import {
   createAnnouncementViaSupabaseRest,
   createNewsViaSupabaseRest,
+  deleteRegistrationViaSupabaseRest,
   isContactStatusCheckError,
   isNetworkOrDnsError,
   isPgFallbackEligibleError,
   isSafeHttpUrl,
   markPreferSupabaseRest,
   markRegistrationSyncedViaSupabaseRest,
+  normalizeCandidateProgressionsMap,
   normalizeContactStatusFromDb,
   parseSiteDisplayValue,
+  readCandidateProgressionsViaSupabaseRest,
   readStoreViaSupabaseRest,
+  saveCandidateProgressionsViaSupabaseRest,
   saveContactViaSupabaseRest,
   saveRegistrationViaSupabaseRest,
   shouldUseSupabaseRestFallback,
@@ -46,7 +50,10 @@ import {
 } from './supabase-db.ts';
 import type {
   Announcement,
+  CandidateAdmissionDecision,
+  CandidateProgressionRecord,
   CompetitionPhase,
+  CompetitionPhaseId,
   ContactMessageRecord,
   ContactPayload,
   MediaAssetKey,
@@ -91,6 +98,7 @@ interface StoreData {
   registrations: RegistrationRecord[];
   contacts: ContactMessageRecord[];
   submissions?: LocalSubmissionRecord[];
+  candidateProgressions?: Record<string, CandidateProgressionRecord>;
   settings: {
     googleAppsScriptUrl: string;
     googleFormActionUrl: string;
@@ -319,6 +327,7 @@ const DEFAULT_STORE: StoreData = {
   registrations: [],
   contacts: [],
   submissions: [],
+  candidateProgressions: {},
 };
 
 let seedPromise: Promise<void> | null = null;
@@ -451,6 +460,9 @@ export async function readJsonStore(): Promise<StoreData> {
       submissionsOpen: Boolean(p.submissionsOpen),
       submissionDeadline: p.submissionDeadline ?? null,
     }));
+    const candidateProgressions = normalizeCandidateProgressionsMap(
+      parsed.candidateProgressions,
+    );
     const loaded: StoreData = {
       settings: {
         ...DEFAULT_STORE.settings,
@@ -470,9 +482,13 @@ export async function readJsonStore(): Promise<StoreData> {
         ? parsed.announcements
         : DEFAULT_STORE.announcements,
       news: parsed.news?.length ? parsed.news : DEFAULT_STORE.news,
-      registrations: parsed.registrations || [],
+      registrations: (parsed.registrations || []).map((reg) => {
+        const progression = candidateProgressions[reg.id];
+        return progression ? { ...reg, progression } : reg;
+      }),
       contacts: parsed.contacts || [],
       submissions: parsed.submissions || [],
+      candidateProgressions,
     };
     inMemoryJsonStore = loaded;
     return loaded;
@@ -672,12 +688,20 @@ export async function readStore(): Promise<StoreData> {
         ]),
       );
       const rawSiteDisplayRow = settingsRows.find((s) => s.key === 'siteDisplay')?.value;
+      const rawProgressionsRow = settingsRows.find(
+        (s) => s.key === 'candidateProgressions',
+      )?.value;
+      const candidateProgressions = normalizeCandidateProgressionsMap(rawProgressionsRow);
 
       const storeData: StoreData = {
         phases: phaseRows.map(mapPhaseRow),
         announcements: announcementRows.map(mapAnnouncementRow),
         news: newsRows.map(mapNewsRow),
-        registrations: registrationRows.map(mapRegistrationRow),
+        registrations: registrationRows.map((row) => {
+          const mapped = mapRegistrationRow(row);
+          const progression = candidateProgressions[mapped.id];
+          return progression ? { ...mapped, progression } : mapped;
+        }),
         contacts: contactRows.map((c) => ({
           id: c.id,
           name: c.name,
@@ -687,6 +711,7 @@ export async function readStore(): Promise<StoreData> {
           status: normalizeContactStatusFromDb(c.status),
           createdAt: c.createdAt instanceof Date ? c.createdAt.toISOString() : String(c.createdAt),
         })),
+        candidateProgressions,
         settings: {
           googleAppsScriptUrl:
             settingsMap.get('googleAppsScriptUrl') ||
@@ -2317,6 +2342,251 @@ export async function updateContactStatusRecord(
     }
     throw new Error('Impossible de mettre à jour ce message.', { cause: error });
   }
+}
+
+export async function getCandidateProgressionsMap(): Promise<
+  Record<string, CandidateProgressionRecord>
+> {
+  if (
+    shouldUseSupabaseRestFallback() ||
+    (!isCloudSqlConfigured() && isSupabaseAdminConfigured())
+  ) {
+    return readCandidateProgressionsViaSupabaseRest();
+  }
+
+  if (!isCloudSqlConfigured()) {
+    const store = await readJsonStore();
+    return normalizeCandidateProgressionsMap(store.candidateProgressions);
+  }
+
+  try {
+    await ensureDbSeeded();
+    const rows = await db
+      .select({ value: appSettingsTable.value })
+      .from(appSettingsTable)
+      .where(eq(appSettingsTable.key, 'candidateProgressions'))
+      .limit(1);
+    return normalizeCandidateProgressionsMap(rows[0]?.value);
+  } catch (error) {
+    if (isPgFallbackEligibleError(error) && isSupabaseAdminConfigured()) {
+      markPreferSupabaseRest();
+      return readCandidateProgressionsViaSupabaseRest();
+    }
+    const store = await readJsonStore();
+    return normalizeCandidateProgressionsMap(store.candidateProgressions);
+  }
+}
+
+export async function getCandidateProgressionForRegistration(
+  registrationId: string,
+): Promise<CandidateProgressionRecord | null> {
+  const map = await getCandidateProgressionsMap();
+  return map[registrationId] || null;
+}
+
+async function persistCandidateProgressionsMap(
+  map: Record<string, CandidateProgressionRecord>,
+): Promise<Record<string, CandidateProgressionRecord>> {
+  const normalized = normalizeCandidateProgressionsMap(map);
+
+  if (
+    shouldUseSupabaseRestFallback() ||
+    (!isCloudSqlConfigured() && isSupabaseAdminConfigured())
+  ) {
+    const saved = await saveCandidateProgressionsViaSupabaseRest(normalized);
+    if (cachedStore) {
+      cachedStore.candidateProgressions = saved;
+      cachedStore.registrations = cachedStore.registrations.map((reg) => ({
+        ...reg,
+        progression: saved[reg.id],
+      }));
+    }
+    withJsonStoreLock((store) => {
+      store.candidateProgressions = saved;
+    }).catch(() => {});
+    return saved;
+  }
+
+  if (!isCloudSqlConfigured()) {
+    return withJsonStoreLock((store) => {
+      store.candidateProgressions = normalized;
+      if (cachedStore) {
+        cachedStore.candidateProgressions = normalized;
+        cachedStore.registrations = cachedStore.registrations.map((reg) => ({
+          ...reg,
+          progression: normalized[reg.id],
+        }));
+      }
+      return normalized;
+    });
+  }
+
+  try {
+    await ensureDbSeeded();
+    await db
+      .insert(appSettingsTable)
+      .values({
+        key: 'candidateProgressions',
+        value: normalized as unknown as Record<string, unknown>,
+      })
+      .onConflictDoUpdate({
+        target: appSettingsTable.key,
+        set: {
+          value: normalized as unknown as Record<string, unknown>,
+          updatedAt: new Date(),
+        },
+      });
+    if (cachedStore) {
+      cachedStore.candidateProgressions = normalized;
+      cachedStore.registrations = cachedStore.registrations.map((reg) => ({
+        ...reg,
+        progression: normalized[reg.id],
+      }));
+    }
+    withJsonStoreLock((store) => {
+      store.candidateProgressions = normalized;
+    }).catch(() => {});
+    return normalized;
+  } catch (error) {
+    if (isPgFallbackEligibleError(error) && isSupabaseAdminConfigured()) {
+      markPreferSupabaseRest();
+      const saved = await saveCandidateProgressionsViaSupabaseRest(normalized);
+      if (cachedStore) {
+        cachedStore.candidateProgressions = saved;
+      }
+      return saved;
+    }
+    throw new Error('Impossible d’enregistrer la progression du candidat.', {
+      cause: error,
+    });
+  }
+}
+
+export async function updateCandidateProgressionRecord(
+  registrationId: string,
+  patch: {
+    currentPhaseId?: CompetitionPhaseId;
+    decision?: CandidateAdmissionDecision;
+    score?: string;
+    recommendation?: string;
+  },
+): Promise<CandidateProgressionRecord | null> {
+  const store = await readStore();
+  const exists = store.registrations.some((r) => r.id === registrationId);
+  if (!exists) return null;
+
+  const currentMap = await getCandidateProgressionsMap();
+  const prev = currentMap[registrationId];
+  const nowIso = new Date().toISOString();
+
+  const nextPhaseId: CompetitionPhaseId =
+    patch.currentPhaseId && ['phase-1', 'phase-2', 'phase-3'].includes(patch.currentPhaseId)
+      ? patch.currentPhaseId
+      : prev?.currentPhaseId || 'phase-1';
+
+  const nextDecision: CandidateAdmissionDecision =
+    patch.decision && ['active', 'admitted', 'eliminated'].includes(patch.decision)
+      ? patch.decision
+      : prev?.decision || 'active';
+
+  const nextScore =
+    patch.score !== undefined ? patch.score.trim().slice(0, 40) : prev?.score || '';
+  const nextRecommendation =
+    patch.recommendation !== undefined
+      ? patch.recommendation.trim().slice(0, 1500)
+      : prev?.recommendation || '';
+
+  const decisionChanged = patch.decision !== undefined && patch.decision !== prev?.decision;
+  const phaseChanged =
+    patch.currentPhaseId !== undefined && patch.currentPhaseId !== prev?.currentPhaseId;
+
+  const entry: CandidateProgressionRecord = {
+    registrationId,
+    currentPhaseId: nextPhaseId,
+    decision: nextDecision,
+    ...(nextScore ? { score: nextScore } : {}),
+    ...(nextRecommendation ? { recommendation: nextRecommendation } : {}),
+    ...(nextDecision !== 'active'
+      ? { decidedAt: decisionChanged || phaseChanged ? nowIso : prev?.decidedAt || nowIso }
+      : {}),
+    updatedAt: nowIso,
+  };
+
+  const nextMap = { ...currentMap, [registrationId]: entry };
+  await persistCandidateProgressionsMap(nextMap);
+  return entry;
+}
+
+export async function deleteRegistrationRecord(
+  registrationId: string,
+): Promise<boolean> {
+  let deleted = false;
+
+  if (
+    shouldUseSupabaseRestFallback() ||
+    (!isCloudSqlConfigured() && isSupabaseAdminConfigured())
+  ) {
+    deleted = await deleteRegistrationViaSupabaseRest(registrationId);
+  } else if (!isCloudSqlConfigured()) {
+    deleted = await withJsonStoreLock((store) => {
+      const before = store.registrations.length;
+      store.registrations = store.registrations.filter((r) => r.id !== registrationId);
+      if (store.submissions) {
+        store.submissions = store.submissions.filter(
+          (s) => s.registrationId !== registrationId,
+        );
+      }
+      return store.registrations.length < before;
+    });
+  } else {
+    try {
+      await ensureDbSeeded();
+      const rows = await db
+        .delete(registrationsTable)
+        .where(eq(registrationsTable.id, registrationId))
+        .returning({ id: registrationsTable.id });
+      deleted = rows.length > 0;
+    } catch (error) {
+      if (isPgFallbackEligibleError(error) && isSupabaseAdminConfigured()) {
+        markPreferSupabaseRest();
+        deleted = await deleteRegistrationViaSupabaseRest(registrationId);
+      } else {
+        throw new Error("Impossible de supprimer l'inscription.", { cause: error });
+      }
+    }
+  }
+
+  if (deleted) {
+    const map = await getCandidateProgressionsMap().catch(
+      () => ({}) as Record<string, CandidateProgressionRecord>,
+    );
+    if (map[registrationId]) {
+      const nextMap = { ...map };
+      delete nextMap[registrationId];
+      await persistCandidateProgressionsMap(nextMap).catch(() => {});
+    }
+    if (cachedStore) {
+      cachedStore.registrations = cachedStore.registrations.filter(
+        (r) => r.id !== registrationId,
+      );
+      if (cachedStore.candidateProgressions) {
+        delete cachedStore.candidateProgressions[registrationId];
+      }
+    }
+    withJsonStoreLock((store) => {
+      store.registrations = store.registrations.filter((r) => r.id !== registrationId);
+      if (store.submissions) {
+        store.submissions = store.submissions.filter(
+          (s) => s.registrationId !== registrationId,
+        );
+      }
+      if (store.candidateProgressions) {
+        delete store.candidateProgressions[registrationId];
+      }
+    }).catch(() => {});
+  }
+
+  return deleted;
 }
 
 export function slugify(text: string): string {

@@ -2,6 +2,8 @@ import { useState, useEffect, useRef, type FormEvent, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowUpRight,
+  Award,
   CheckCircle2,
   Copy,
   Download,
@@ -20,10 +22,12 @@ import {
   Pin,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Smartphone,
   Trash2,
   Unlock,
+  UserX,
   Video,
   X,
   XCircle,
@@ -43,7 +47,10 @@ import type {
   AdminSubmissionAccess,
   AdminSubmissionItem,
   Announcement,
+  CandidateAdmissionDecision,
+  CandidateProgressionRecord,
   CompetitionPhase,
+  CompetitionPhaseId,
   ContactMessageRecord,
   DepotResourceItem,
   DepotResourceKind,
@@ -264,9 +271,22 @@ export function GestionPage() {
   const [newsStatus, setNewsStatus] = useState<PublicationStatus>('published');
   const [newsImage, setNewsImage] = useState<MediaAssetKey>('campus');
 
-  // Candidate search & pagination
+  // Candidate search, stage filter, progression modal & pagination
   const [candidateSearch, setCandidateSearch] = useState('');
+  const [candidateStageFilter, setCandidateStageFilter] = useState<
+    'all' | 'phase-1' | 'phase-2' | 'phase-3' | 'eliminated'
+  >('all');
   const [candidatePage, setCandidatePage] = useState(1);
+  const [progressionSavingId, setProgressionSavingId] = useState<string | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+  const [deletingCandidateId, setDeletingCandidateId] = useState<string | null>(null);
+  const [editingCandidate, setEditingCandidate] = useState<RegistrationRecord | null>(null);
+  const [progPhaseDraft, setProgPhaseDraft] = useState<CompetitionPhaseId>('phase-1');
+  const [progDecisionDraft, setProgDecisionDraft] =
+    useState<CandidateAdmissionDecision>('active');
+  const [progScoreDraft, setProgScoreDraft] = useState('');
+  const [progRecommendationDraft, setProgRecommendationDraft] = useState('');
+  const [progModalError, setProgModalError] = useState('');
 
   // Settings form
   const [gasUrl, setGasUrl] = useState('');
@@ -1386,6 +1406,171 @@ export function GestionPage() {
     }
   }
 
+  function getCandidatePhaseLabel(phaseId: CompetitionPhaseId): string {
+    if (phaseId === 'phase-3') return "Phase 03 · L'Éloquence (Finale)";
+    if (phaseId === 'phase-2') return 'Phase 02 · La Connaissance';
+    return 'Phase 01 · La Plume';
+  }
+
+  function getNextPhaseId(phaseId: CompetitionPhaseId): CompetitionPhaseId | null {
+    if (phaseId === 'phase-1') return 'phase-2';
+    if (phaseId === 'phase-2') return 'phase-3';
+    return null;
+  }
+
+  function openProgressionModal(candidate: RegistrationRecord) {
+    const prog = candidate.progression;
+    setEditingCandidate(candidate);
+    setProgPhaseDraft(prog?.currentPhaseId || 'phase-1');
+    setProgDecisionDraft(prog?.decision || 'active');
+    setProgScoreDraft(prog?.score || '');
+    setProgRecommendationDraft(prog?.recommendation || '');
+    setProgModalError('');
+  }
+
+  async function saveCandidateProgression(
+    registrationId: string,
+    payload: {
+      currentPhaseId?: CompetitionPhaseId;
+      decision?: CandidateAdmissionDecision;
+      score?: string;
+      recommendation?: string;
+    },
+    successNotice: string,
+  ): Promise<boolean> {
+    setProgressionSavingId(registrationId);
+    setProgModalError('');
+    setNotice('');
+    try {
+      const res = await fetchApiJson<{
+        ok: boolean;
+        progression: CandidateProgressionRecord;
+      }>(`/api/admin/registrations/${registrationId}/progression`, {
+        method: 'PATCH',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+      });
+
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              registrations: prev.registrations.map((r) =>
+                r.id === registrationId ? { ...r, progression: res.progression } : r,
+              ),
+            }
+          : prev,
+      );
+      setNotice(successNotice);
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Impossible de mettre à jour la progression du candidat.';
+      setProgModalError(msg);
+      setNotice(msg);
+      return false;
+    } finally {
+      setProgressionSavingId(null);
+    }
+  }
+
+  async function handleQuickPromote(candidate: RegistrationRecord) {
+    const currentPhase = candidate.progression?.currentPhaseId || 'phase-1';
+    const nextPhase = getNextPhaseId(currentPhase);
+    if (!nextPhase) return;
+    await saveCandidateProgression(
+      candidate.id,
+      { currentPhaseId: nextPhase, decision: 'admitted' },
+      `${candidate.firstName} ${candidate.lastName} (${candidate.referenceCode}) passe en ${getCandidatePhaseLabel(nextPhase)}.`,
+    );
+  }
+
+  async function handleQuickEliminate(candidate: RegistrationRecord) {
+    await saveCandidateProgression(
+      candidate.id,
+      { decision: 'eliminated' },
+      `${candidate.firstName} ${candidate.lastName} (${candidate.referenceCode}) est marqué(e) non admis(e) · accès dépôt clôturé.`,
+    );
+  }
+
+  async function handleQuickReinstate(candidate: RegistrationRecord) {
+    await saveCandidateProgression(
+      candidate.id,
+      { decision: 'active' },
+      `${candidate.firstName} ${candidate.lastName} (${candidate.referenceCode}) a été réintégré(e) dans le parcours.`,
+    );
+  }
+
+  async function handleModalSaveProgression(
+    overrideDecision?: CandidateAdmissionDecision,
+    advanceIfPossible = false,
+  ) {
+    if (!editingCandidate) return;
+    const basePhase = progPhaseDraft;
+    const targetPhase =
+      advanceIfPossible && getNextPhaseId(basePhase)
+        ? (getNextPhaseId(basePhase) as CompetitionPhaseId)
+        : basePhase;
+    const targetDecision = overrideDecision || progDecisionDraft;
+    const label =
+      targetDecision === 'eliminated'
+        ? `${editingCandidate.firstName} ${editingCandidate.lastName} est marqué(e) non admis(e) avec note/recommandations enregistrées.`
+        : targetDecision === 'admitted'
+          ? `${editingCandidate.firstName} ${editingCandidate.lastName} est admis(e) en ${getCandidatePhaseLabel(targetPhase)}.`
+          : `Note et consignes enregistrées pour ${editingCandidate.firstName} ${editingCandidate.lastName}.`;
+
+    const ok = await saveCandidateProgression(
+      editingCandidate.id,
+      {
+        currentPhaseId: targetPhase,
+        decision: targetDecision,
+        score: progScoreDraft,
+        recommendation: progRecommendationDraft,
+      },
+      label,
+    );
+    if (ok) {
+      setEditingCandidate(null);
+    }
+  }
+
+  async function handleDeleteCandidatePermanently(candidate: RegistrationRecord) {
+    setDeletingCandidateId(candidate.id);
+    setNotice('');
+    try {
+      await fetchApiJson(`/api/admin/registrations/${candidate.id}`, {
+        method: 'DELETE',
+        headers: buildAuthHeaders(),
+      });
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              registrations: prev.registrations.filter((r) => r.id !== candidate.id),
+            }
+          : prev,
+      );
+      setDeleteConfirmId(null);
+      if (editingCandidate?.id === candidate.id) {
+        setEditingCandidate(null);
+      }
+      setNotice(
+        `Le dossier ${candidate.referenceCode} (${candidate.firstName} ${candidate.lastName}) a été supprimé définitivement.`,
+      );
+      loadSubmissions();
+    } catch (err) {
+      setNotice(
+        err instanceof Error
+          ? err.message
+          : "Impossible de supprimer définitivement l'inscription.",
+      );
+    } finally {
+      setDeletingCandidateId(null);
+    }
+  }
+
   function exportCsv() {
     if (!data?.registrations.length) return;
     const headers = [
@@ -1401,27 +1586,45 @@ export function GestionPage() {
       'Filière',
       'Niveau',
       'Matricule',
+      'Phase actuelle',
+      'Statut admission',
+      'Note',
+      'Recommandations jury',
       'Motivation',
       'Expérience',
       'Synchro Google Sheets',
     ];
-    const rows = data.registrations.map((r) => [
-      r.referenceCode,
-      r.createdAt,
-      r.firstName,
-      r.lastName,
-      r.email,
-      r.phone,
-      r.birthDate,
-      r.gender,
-      r.institution,
-      r.department,
-      r.studyLevel,
-      r.studentId,
-      r.motivation,
-      r.readingExperience || '',
-      r.syncedToGoogleSheets ? 'Oui' : 'Non',
-    ]);
+    const rows = data.registrations.map((r) => {
+      const phaseId = r.progression?.currentPhaseId || 'phase-1';
+      const decision = r.progression?.decision || 'active';
+      const decisionText =
+        decision === 'eliminated'
+          ? 'Non admis(e)'
+          : decision === 'admitted'
+            ? 'Admis(e)'
+            : 'En lice';
+      return [
+        r.referenceCode,
+        r.createdAt,
+        r.firstName,
+        r.lastName,
+        r.email,
+        r.phone,
+        r.birthDate,
+        r.gender,
+        r.institution,
+        r.department,
+        r.studyLevel,
+        r.studentId,
+        getCandidatePhaseLabel(phaseId),
+        decisionText,
+        r.progression?.score || '',
+        r.progression?.recommendation || '',
+        r.motivation,
+        r.readingExperience || '',
+        r.syncedToGoogleSheets ? 'Oui' : 'Non',
+      ];
+    });
     const csvContent = [headers, ...rows]
       .map((row) =>
         row
@@ -1444,19 +1647,30 @@ export function GestionPage() {
 
   const filteredCandidates = useMemo(() => {
     if (!data?.registrations) return [];
-    if (!candidateSearch.trim()) return data.registrations;
-    const q = candidateSearch.trim().toLowerCase();
-    return data.registrations.filter(
-      (r) =>
+    return data.registrations.filter((r) => {
+      const phaseId = r.progression?.currentPhaseId || 'phase-1';
+      const decision = r.progression?.decision || 'active';
+
+      if (candidateStageFilter === 'eliminated') {
+        if (decision !== 'eliminated') return false;
+      } else if (candidateStageFilter !== 'all') {
+        if (decision === 'eliminated' || phaseId !== candidateStageFilter) return false;
+      }
+
+      if (!candidateSearch.trim()) return true;
+      const q = candidateSearch.trim().toLowerCase();
+      return (
         r.referenceCode.toLowerCase().includes(q) ||
         r.firstName.toLowerCase().includes(q) ||
         r.lastName.toLowerCase().includes(q) ||
         r.email.toLowerCase().includes(q) ||
         r.studentId.toLowerCase().includes(q) ||
         r.department.toLowerCase().includes(q) ||
-        r.institution.toLowerCase().includes(q),
-    );
-  }, [data?.registrations, candidateSearch]);
+        r.institution.toLowerCase().includes(q) ||
+        (r.progression?.score || '').toLowerCase().includes(q)
+      );
+    });
+  }, [data?.registrations, candidateSearch, candidateStageFilter]);
 
   const totalCandidatePages =
     Math.ceil(filteredCandidates.length / CANDIDATES_PER_PAGE) || 1;
@@ -1466,15 +1680,46 @@ export function GestionPage() {
   }, [filteredCandidates, candidatePage]);
 
   const stats = useMemo(() => {
-    if (!data?.registrations) return { total: 0, byDept: {}, byLevel: {} };
+    if (!data?.registrations) {
+      return {
+        total: 0,
+        phase1Active: 0,
+        phase2Admitted: 0,
+        phase3Finalists: 0,
+        eliminated: 0,
+        byDept: {},
+        byLevel: {},
+      };
+    }
     const byDept: Record<string, number> = {};
     const byLevel: Record<string, number> = {};
+    let phase1Active = 0;
+    let phase2Admitted = 0;
+    let phase3Finalists = 0;
+    let eliminated = 0;
+
     for (const r of data.registrations) {
       byDept[r.department] = (byDept[r.department] || 0) + 1;
       byLevel[r.studyLevel] = (byLevel[r.studyLevel] || 0) + 1;
+
+      const phaseId = r.progression?.currentPhaseId || 'phase-1';
+      const decision = r.progression?.decision || 'active';
+      if (decision === 'eliminated') {
+        eliminated += 1;
+      } else if (phaseId === 'phase-3') {
+        phase3Finalists += 1;
+      } else if (phaseId === 'phase-2') {
+        phase2Admitted += 1;
+      } else {
+        phase1Active += 1;
+      }
     }
     return {
       total: data.registrations.length,
+      phase1Active,
+      phase2Admitted,
+      phase3Finalists,
+      eliminated,
       byDept,
       byLevel,
     };
@@ -2746,7 +2991,7 @@ export function GestionPage() {
         {/* ONGLET CANDIDATS */}
         {tab === 'candidats' && (
           <div className="space-y-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="p-5 bg-white border border-ucaep-brown/15 rounded-sm space-y-1">
                 <p className="text-xs uppercase tracking-wider text-ucaep-brown/75 font-medium">
                   Total des inscrits
@@ -2756,73 +3001,122 @@ export function GestionPage() {
                 </p>
               </div>
 
-              <div className="p-5 bg-white border border-ucaep-brown/15 rounded-sm space-y-2 md:col-span-2">
+              <div className="p-5 bg-white border border-ucaep-brown/15 rounded-sm space-y-1">
                 <p className="text-xs uppercase tracking-wider text-ucaep-brown/75 font-medium">
-                  Répartition par filière et niveau
+                  En lice · Phase 01
                 </p>
-                <div className="flex flex-wrap gap-2 text-xs">
-                  {Object.entries(stats.byDept).map(([dept, count]) => (
-                    <span
-                      key={dept}
-                      className="px-2.5 py-1 bg-ucaep-ivory/60 text-ucaep-brown rounded-sm font-medium"
-                    >
-                      {dept} : <strong className="tabular-nums">{count}</strong>
-                    </span>
-                  ))}
-                  {Object.entries(stats.byLevel).map(([level, count]) => (
-                    <span
-                      key={level}
-                      className="px-2.5 py-1 bg-ucaep-green/10 text-ucaep-green rounded-sm font-medium"
-                    >
-                      {level} : <strong className="tabular-nums">{count}</strong>
-                    </span>
-                  ))}
-                </div>
+                <p className="text-3xl font-serif font-bold text-ucaep-brown tabular-nums">
+                  {stats.phase1Active}
+                </p>
+              </div>
+
+              <div className="p-5 bg-white border border-ucaep-green/35 rounded-sm space-y-1">
+                <p className="text-xs uppercase tracking-wider text-ucaep-green font-semibold">
+                  Admis P02 &amp; Finale
+                </p>
+                <p className="text-3xl font-serif font-bold text-ucaep-green tabular-nums">
+                  {stats.phase2Admitted + stats.phase3Finalists}
+                </p>
+                <p className="text-[11px] text-ucaep-ink/65 tabular-nums">
+                  Phase 02 : {stats.phase2Admitted} · Finale : {stats.phase3Finalists}
+                </p>
+              </div>
+
+              <div className="p-5 bg-white border border-red-300/80 rounded-sm space-y-1">
+                <p className="text-xs uppercase tracking-wider text-red-900/80 font-semibold">
+                  Non admis / Retirés
+                </p>
+                <p className="text-3xl font-serif font-bold text-red-900 tabular-nums">
+                  {stats.eliminated}
+                </p>
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4">
-              <div className="relative flex-1 max-w-md">
-                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ucaep-brown/50" />
-                <input
-                  type="text"
-                  placeholder="Rechercher par nom, e-mail, matricule, code..."
-                  value={candidateSearch}
-                  onChange={(e) => {
-                    setCandidateSearch(e.target.value);
-                    setCandidatePage(1);
-                  }}
-                  className="w-full pl-9 pr-3.5 py-2 text-sm border border-ucaep-brown/25 rounded-sm bg-white focus:outline-none focus:border-ucaep-gold"
-                />
+            <div className="p-4 bg-white border border-ucaep-brown/15 rounded-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5" role="tablist">
+                  {(
+                    [
+                      { id: 'all', label: `Tous (${stats.total})` },
+                      { id: 'phase-1', label: `Phase 01 (${stats.phase1Active})` },
+                      { id: 'phase-2', label: `Admis Phase 02 (${stats.phase2Admitted})` },
+                      { id: 'phase-3', label: `Finale P03 (${stats.phase3Finalists})` },
+                      { id: 'eliminated', label: `Non admis (${stats.eliminated})` },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setCandidateStageFilter(item.id);
+                        setCandidatePage(1);
+                      }}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-sm border transition-colors tabular-nums ${
+                        candidateStageFilter === item.id
+                          ? 'bg-ucaep-brown text-ucaep-paper border-ucaep-brown'
+                          : 'bg-ucaep-paper text-ucaep-brown border-ucaep-brown/20 hover:border-ucaep-brown/45'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs text-ucaep-ink/70">
+                  {Object.entries(stats.byDept)
+                    .slice(0, 6)
+                    .map(([dept, count], idx) => (
+                      <span key={dept} className="tabular-nums">
+                        {idx > 0 ? ' · ' : ''}
+                        {dept} : <strong className="text-ucaep-brown">{count}</strong>
+                      </span>
+                    ))}
+                </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => loadOverview()}
-                  disabled={isRefreshing}
-                  className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper transition-colors disabled:opacity-50"
-                  title="Rafraîchir la liste des inscrits"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-                  <span>Actualiser</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={exportCsv}
-                  disabled={!data.registrations.length}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] transition-colors disabled:opacity-40"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Exporter en CSV (Excel)</span>
-                </button>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2 border-t border-ucaep-brown/10">
+                <div className="relative flex-1 max-w-md">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-ucaep-brown/50" />
+                  <input
+                    type="text"
+                    placeholder="Rechercher par nom, e-mail, matricule, note, code..."
+                    value={candidateSearch}
+                    onChange={(e) => {
+                      setCandidateSearch(e.target.value);
+                      setCandidatePage(1);
+                    }}
+                    className="w-full pl-9 pr-3.5 py-2 text-sm border border-ucaep-brown/25 rounded-sm bg-white focus:outline-none focus:border-ucaep-gold"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => loadOverview()}
+                    disabled={isRefreshing}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper transition-colors disabled:opacity-50"
+                    title="Rafraîchir la liste des inscrits"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                    <span>Actualiser</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={exportCsv}
+                    disabled={!data.registrations.length}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] transition-colors disabled:opacity-40"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Exporter en CSV (Excel)</span>
+                  </button>
+                </div>
               </div>
             </div>
 
             {filteredCandidates.length === 0 ? (
               <div className="p-8 bg-white border border-ucaep-brown/15 rounded-sm text-sm text-ucaep-ink/70">
-                {candidateSearch
-                  ? 'Aucun inscrit ne correspond à votre recherche.'
+                {candidateSearch || candidateStageFilter !== 'all'
+                  ? 'Aucun inscrit ne correspond à ce filtre.'
                   : "Personne ne s'est encore inscrit pour le moment."}
               </div>
             ) : (
@@ -2831,35 +3125,187 @@ export function GestionPage() {
                   <table className="w-full text-left text-sm">
                     <thead className="border-b border-ucaep-brown/15 text-xs uppercase tracking-wider text-ucaep-brown bg-ucaep-paper">
                       <tr>
-                        <th className="py-3 px-4">Référence</th>
-                        <th className="py-3 px-4">Participant</th>
-                        <th className="py-3 px-4">Filière &amp; Niveau</th>
-                        <th className="py-3 px-4">Matricule</th>
-                        <th className="py-3 px-4">Contact</th>
-                        <th className="py-3 px-4 text-right">Date</th>
+                        <th className="py-3 px-4">Candidat &amp; Code</th>
+                        <th className="py-3 px-4">Filière &amp; Contact</th>
+                        <th className="py-3 px-4">Parcours &amp; Décision</th>
+                        <th className="py-3 px-4">Note &amp; Consignes</th>
+                        <th className="py-3 px-4 text-right">Actions jury</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-ucaep-brown/10 tabular-nums">
-                      {paginatedCandidates.map((r) => (
-                        <tr key={r.id} className="hover:bg-ucaep-paper/60 transition-colors">
-                          <td className="py-3 px-4 font-semibold text-ucaep-brown">
-                            {r.referenceCode}
-                          </td>
-                          <td className="py-3 px-4">
-                            {r.firstName} {r.lastName}
-                          </td>
-                          <td className="py-3 px-4 text-xs text-ucaep-ink/80">
-                            {r.department} · {r.studyLevel}
-                          </td>
-                          <td className="py-3 px-4 text-xs font-mono">{r.studentId}</td>
-                          <td className="py-3 px-4 text-xs text-ucaep-ink/75">
-                            {r.email} · {r.phone}
-                          </td>
-                          <td className="py-3 px-4 text-xs text-right text-ucaep-ink/60">
-                            {formatFrenchDate(r.createdAt)}
-                          </td>
-                        </tr>
-                      ))}
+                      {paginatedCandidates.map((r) => {
+                        const phaseId = r.progression?.currentPhaseId || 'phase-1';
+                        const decision = r.progression?.decision || 'active';
+                        const isEliminated = decision === 'eliminated';
+                        const nextPhase = getNextPhaseId(phaseId);
+                        const isSavingThis = progressionSavingId === r.id;
+                        const isDeletingThis = deletingCandidateId === r.id;
+                        const confirmingDelete = deleteConfirmId === r.id;
+
+                        return (
+                          <tr
+                            key={r.id}
+                            className={`transition-colors align-top ${
+                              isEliminated
+                                ? 'bg-red-50/25 hover:bg-red-50/40'
+                                : 'hover:bg-ucaep-paper/60'
+                            }`}
+                          >
+                            <td className="py-3.5 px-4 space-y-0.5">
+                              <div className="font-semibold text-ucaep-brown">
+                                {r.firstName} {r.lastName}
+                              </div>
+                              <div className="text-xs font-mono font-semibold text-ucaep-gold">
+                                {r.referenceCode}
+                              </div>
+                              <div className="text-[11px] text-ucaep-ink/55">
+                                Inscrit le {formatFrenchDate(r.createdAt)}
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-4 text-xs text-ucaep-ink/80 space-y-0.5">
+                              <div className="font-medium text-ucaep-brown">
+                                {r.department} · {r.studyLevel}
+                              </div>
+                              <div className="font-mono text-[11px] text-ucaep-ink/70">
+                                Mat. {r.studentId}
+                              </div>
+                              <div className="text-[11px] text-ucaep-ink/70 break-all">
+                                {r.email} · {r.phone}
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-4 space-y-1.5">
+                              <div className="inline-block px-2.5 py-1 text-[11px] font-semibold border rounded-sm bg-ucaep-paper border-ucaep-brown/20 text-ucaep-brown">
+                                {getCandidatePhaseLabel(phaseId)}
+                              </div>
+                              <div>
+                                {isEliminated ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border rounded-sm bg-red-50 text-red-900 border-red-300">
+                                    <XCircle className="w-3 h-3" />
+                                    <span>Non admis(e) · Accès clôturé</span>
+                                  </span>
+                                ) : decision === 'admitted' ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border rounded-sm bg-emerald-50 text-emerald-900 border-emerald-300">
+                                    <Award className="w-3 h-3" />
+                                    <span>Admis(e) au cap supérieur</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[11px] font-medium text-ucaep-ink/65">
+                                    En cours d&apos;évaluation
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+
+                            <td className="py-3.5 px-4 max-w-xs space-y-1">
+                              {r.progression?.score ? (
+                                <div className="text-xs font-mono font-bold text-ucaep-brown">
+                                  Note : {r.progression.score}
+                                </div>
+                              ) : (
+                                <div className="text-xs text-ucaep-ink/45">
+                                  Aucune note attribuée
+                                </div>
+                              )}
+                              {r.progression?.recommendation ? (
+                                <p className="text-xs text-ucaep-ink/80 line-clamp-2 leading-snug">
+                                  {r.progression.recommendation}
+                                </p>
+                              ) : (
+                                <p className="text-[11px] text-ucaep-ink/45">
+                                  Aucune recommandation
+                                </p>
+                              )}
+                            </td>
+
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                                {!isEliminated && nextPhase && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis || isDeletingThis}
+                                    onClick={() => handleQuickPromote(r)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm bg-ucaep-green text-ucaep-paper hover:bg-[#233d27] transition-colors disabled:opacity-50 whitespace-nowrap"
+                                    title={`Faire passer à : ${getCandidatePhaseLabel(nextPhase)}`}
+                                  >
+                                    <ArrowUpRight className="w-3.5 h-3.5" />
+                                    <span>
+                                      {nextPhase === 'phase-2'
+                                        ? 'Passer Phase 02'
+                                        : 'Passer Finale'}
+                                    </span>
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis || isDeletingThis}
+                                  onClick={() => openProgressionModal(r)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:border-ucaep-gold transition-colors disabled:opacity-50 whitespace-nowrap"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Note &amp; Décision</span>
+                                </button>
+
+                                {isEliminated ? (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis || isDeletingThis}
+                                    onClick={() => handleQuickReinstate(r)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm border border-ucaep-green/40 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 transition-colors disabled:opacity-50 whitespace-nowrap"
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    <span>Réintégrer</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis || isDeletingThis}
+                                    onClick={() => handleQuickEliminate(r)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 transition-colors disabled:opacity-50 whitespace-nowrap"
+                                    title="Retirer du concours (non admis · bloque l'espace de dépôt)"
+                                  >
+                                    <UserX className="w-3.5 h-3.5" />
+                                    <span>Retirer</span>
+                                  </button>
+                                )}
+
+                                {confirmingDelete ? (
+                                  <div className="inline-flex items-center gap-1">
+                                    <button
+                                      type="button"
+                                      disabled={isDeletingThis}
+                                      onClick={() => handleDeleteCandidatePermanently(r)}
+                                      className="px-2 py-1.5 text-[11px] font-semibold rounded-sm bg-red-800 text-white hover:bg-red-900 disabled:opacity-50 whitespace-nowrap"
+                                    >
+                                      {isDeletingThis ? 'Suppression...' : 'Confirmer suppr.'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isDeletingThis}
+                                      onClick={() => setDeleteConfirmId(null)}
+                                      className="px-2 py-1.5 text-[11px] font-medium rounded-sm border border-ucaep-brown/20 bg-white text-ucaep-brown"
+                                    >
+                                      Annuler
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis || isDeletingThis}
+                                    onClick={() => setDeleteConfirmId(r.id)}
+                                    className="p-1.5 text-ucaep-brown/60 hover:text-red-800 border border-ucaep-brown/20 rounded-sm bg-white transition-colors"
+                                    title="Supprimer définitivement cette inscription"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -4589,6 +5035,198 @@ export function GestionPage() {
                   previewDevice === 'mobile' ? 'w-[390px]' : 'w-full'
                 }`}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODALE ÉVALUATION, NOTE & PROGRESSION DU CANDIDAT */}
+      {editingCandidate && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Évaluation et progression du candidat"
+          className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4"
+        >
+          <div className="bg-ucaep-paper border border-ucaep-brown/25 rounded-sm shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+            <div className="px-6 py-4 bg-white border-b border-ucaep-brown/15 flex items-start justify-between gap-4">
+              <div className="space-y-0.5">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
+                  Décision du jury &amp; suivi candidat
+                </p>
+                <h3 className="font-serif text-2xl font-semibold text-ucaep-brown">
+                  {editingCandidate.firstName} {editingCandidate.lastName}
+                </h3>
+                <p className="text-xs text-ucaep-ink/70 tabular-nums">
+                  <span className="font-mono font-semibold text-ucaep-brown">
+                    {editingCandidate.referenceCode}
+                  </span>
+                  {' · '}
+                  {editingCandidate.department} ({editingCandidate.studyLevel})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCandidate(null)}
+                className="p-1.5 rounded-sm border border-ucaep-brown/20 text-ucaep-brown hover:bg-ucaep-paper"
+                aria-label="Fermer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-5">
+              {progModalError && (
+                <div
+                  role="alert"
+                  className="p-3 bg-red-50 border border-red-300 rounded-sm text-xs text-red-900 flex items-start gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{progModalError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="prog-phase"
+                    className="block text-xs font-semibold uppercase tracking-wider text-ucaep-brown"
+                  >
+                    Phase atteinte
+                  </label>
+                  <select
+                    id="prog-phase"
+                    value={progPhaseDraft}
+                    onChange={(e) =>
+                      setProgPhaseDraft(e.target.value as CompetitionPhaseId)
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold"
+                  >
+                    <option value="phase-1">Phase 01 · La Plume</option>
+                    <option value="phase-2">Phase 02 · La Connaissance</option>
+                    <option value="phase-3">Phase 03 · L&apos;Éloquence (Finale)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="prog-decision"
+                    className="block text-xs font-semibold uppercase tracking-wider text-ucaep-brown"
+                  >
+                    Statut d&apos;admission
+                  </label>
+                  <select
+                    id="prog-decision"
+                    value={progDecisionDraft}
+                    onChange={(e) =>
+                      setProgDecisionDraft(
+                        e.target.value as CandidateAdmissionDecision,
+                      )
+                    }
+                    className="w-full px-3 py-2 text-sm bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold"
+                  >
+                    <option value="active">En cours d&apos;évaluation</option>
+                    <option value="admitted">
+                      Admis(e) · Passage confirmé (animation festive)
+                    </option>
+                    <option value="eliminated">
+                      Non admis(e) · Retiré(e) (bloque l&apos;espace de dépôt)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="prog-score"
+                  className="block text-xs font-semibold uppercase tracking-wider text-ucaep-brown"
+                >
+                  Note attribuée au candidat (visible dans son espace personnel)
+                </label>
+                <input
+                  id="prog-score"
+                  type="text"
+                  maxLength={40}
+                  value={progScoreDraft}
+                  onChange={(e) => setProgScoreDraft(e.target.value)}
+                  placeholder="Ex. 16,5 / 20"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="prog-reco"
+                  className="block text-xs font-semibold uppercase tracking-wider text-ucaep-brown"
+                >
+                  Recommandations ou consignes de l&apos;administrateur
+                </label>
+                <textarea
+                  id="prog-reco"
+                  rows={4}
+                  maxLength={1500}
+                  value={progRecommendationDraft}
+                  onChange={(e) => setProgRecommendationDraft(e.target.value)}
+                  placeholder="Écrivez vos appréciations, conseils de diction ou consignes pour la suite du concours..."
+                  className="w-full px-3.5 py-2.5 text-sm bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold leading-relaxed"
+                />
+                <p className="text-[11px] text-ucaep-ink/60 text-right tabular-nums">
+                  {progRecommendationDraft.length} / 1500 caractères
+                </p>
+              </div>
+
+              <div className="p-3.5 bg-white border border-ucaep-brown/12 rounded-sm text-xs text-ucaep-ink/75 leading-relaxed">
+                Le candidat retrouve immédiatement sa <strong>note</strong>, vos{' '}
+                <strong>recommandations</strong> et l&apos;animation correspondant à son
+                résultat dès qu&apos;il ouvre son espace personnel (<code>/depot</code>).
+                En cas de non-admission, il conserve l&apos;accès à toutes les pages
+                publiques mais ne peut plus déposer de productions.
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-ucaep-brown/15">
+                <div className="flex flex-wrap items-center gap-2">
+                  {getNextPhaseId(progPhaseDraft) && (
+                    <button
+                      type="button"
+                      disabled={progressionSavingId === editingCandidate.id}
+                      onClick={() => handleModalSaveProgression('admitted', true)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-sm bg-ucaep-green text-ucaep-paper hover:bg-[#233d27] transition-colors disabled:opacity-50"
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                      <span>Admettre à la phase suivante</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={progressionSavingId === editingCandidate.id}
+                    onClick={() => handleModalSaveProgression()}
+                    className="px-4 py-2.5 text-xs font-semibold rounded-sm bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] transition-colors disabled:opacity-50"
+                  >
+                    {progressionSavingId === editingCandidate.id
+                      ? 'Enregistrement...'
+                      : 'Enregistrer la fiche'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={progressionSavingId === editingCandidate.id}
+                    onClick={() => handleModalSaveProgression('eliminated', false)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-sm border border-red-300 bg-red-50 text-red-900 hover:bg-red-100 transition-colors disabled:opacity-50"
+                  >
+                    <UserX className="w-3.5 h-3.5" />
+                    <span>Marquer non admis(e)</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setEditingCandidate(null)}
+                  className="px-3.5 py-2 text-xs font-medium text-ucaep-brown hover:underline"
+                >
+                  Fermer
+                </button>
+              </div>
             </div>
           </div>
         </div>
