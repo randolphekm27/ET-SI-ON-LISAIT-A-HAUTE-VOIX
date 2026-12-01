@@ -26,6 +26,7 @@ import {
   normalizeSiteDisplayConfig,
 } from './store.ts';
 import {
+  completeAdminVideoUpload,
   completeCandidateSubmission,
   deleteAllStoredFilesForCandidate,
   enforceSubmissionRateLimit,
@@ -33,6 +34,7 @@ import {
   getCandidateSubmissionStatus,
   getSubmissionsPublicConfig,
   handleLocalFileUpload,
+  initAdminVideoUpload,
   initCandidateSubmission,
   isSubmissionHttpError,
   listAdminSubmissions,
@@ -1102,6 +1104,76 @@ export function registerApiRoutes(app: express.Express) {
       res.status(500).json({ error: 'Mise à jour du dépôt impossible.' });
     }
   });
+
+  app.post(
+    '/api/admin/submissions/video-init',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const body = (req.body || {}) as {
+          registrationId?: string;
+          phaseId?: string;
+          videoSlot?: number;
+          fileName?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+        };
+        const result = await initAdminVideoUpload({
+          registrationId: typeof body.registrationId === 'string' ? body.registrationId : '',
+          phaseId: typeof body.phaseId === 'string' && body.phaseId.trim() ? body.phaseId : 'phase-1',
+          videoSlot: body.videoSlot === 2 ? 2 : 1,
+          fileName: typeof body.fileName === 'string' ? body.fileName : '',
+          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+          sizeBytes: Number(body.sizeBytes || 0),
+        });
+        res.json(result);
+      } catch (error) {
+        if (isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: "Impossible de préparer l'import vidéo pour ce candidat.",
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/submissions/video-complete',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const body = (req.body || {}) as {
+          registrationId?: string;
+          phaseId?: string;
+          videoSlot?: number;
+          storagePath?: string;
+          fileName?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+        };
+        const result = await completeAdminVideoUpload({
+          registrationId: typeof body.registrationId === 'string' ? body.registrationId : '',
+          phaseId: typeof body.phaseId === 'string' && body.phaseId.trim() ? body.phaseId : 'phase-1',
+          videoSlot: body.videoSlot === 2 ? 2 : 1,
+          storagePath: typeof body.storagePath === 'string' ? body.storagePath : '',
+          fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
+        });
+        res.json({ ok: true, ...result });
+      } catch (error) {
+        if (isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: "Impossible d'enregistrer la vidéo importée.",
+        });
+      }
+    },
+  );
 
   app.delete(
     '/api/admin/submissions/:id/video/:slot',

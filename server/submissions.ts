@@ -41,6 +41,7 @@ import {
   type DbSubmissionRowLike,
   getCandidateSubmissionsViaSupabaseRest,
   getPhaseByIdViaSupabaseRest,
+  getRegistrationByIdViaSupabaseRest,
   getSubmissionByIdViaSupabaseRest,
   getSubmissionForCandidatePhaseViaSupabaseRest,
   isPgFallbackEligibleError,
@@ -2000,6 +2001,279 @@ export async function deleteAllStoredFilesForCandidate(
   for (const p of paths) {
     await deleteStoredFileIfExists(p);
   }
+}
+
+export async function getRegistrationByIdForAdmin(
+  registrationId: string,
+): Promise<DbRegistrationRowLike | null> {
+  await assertDatabaseReady();
+  const cleanId = (registrationId || '').trim();
+  if (!cleanId) return null;
+
+  return withDbMode<DbRegistrationRowLike | null>({
+    pg: async () => {
+      const rows = await db
+        .select()
+        .from(registrationsTable)
+        .where(eq(registrationsTable.id, cleanId))
+        .limit(1);
+      return rows[0] || null;
+    },
+    rest: () => getRegistrationByIdViaSupabaseRest(cleanId),
+    local: async () => {
+      const store = await readJsonStore();
+      const found = store.registrations.find((r) => r.id === cleanId);
+      return found
+        ? {
+            ...found,
+            readingExperience: found.readingExperience || '',
+          }
+        : null;
+    },
+  });
+}
+
+export async function initAdminVideoUpload(input: {
+  registrationId: string;
+  phaseId: string;
+  videoSlot: 1 | 2;
+  fileName: string;
+  mimeType?: string;
+  sizeBytes: number;
+}): Promise<{
+  uploadMode: SubmissionUploadMode;
+  storagePath: string;
+  token: string;
+  signedUrl: string;
+  normalizedMimeType: string;
+  maxBytes: number;
+}> {
+  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
+  if (!candidate) {
+    throw new SubmissionHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const phase = await getPhaseForSubmission(input.phaseId);
+  if (!phase) {
+    throw new SubmissionHttpError(404, 'Phase du concours introuvable.');
+  }
+
+  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
+  const rawFileName = (input.fileName || '').trim();
+  const sizeBytes = Number(input.sizeBytes);
+  if (!rawFileName) {
+    throw new SubmissionHttpError(400, 'Le nom du fichier vidéo est obligatoire.');
+  }
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new SubmissionHttpError(400, 'Ce fichier semble vide (0 octet).');
+  }
+  if (sizeBytes > MAX_UPLOAD_BYTES) {
+    throw new SubmissionHttpError(
+      400,
+      'Cette vidéo dépasse la limite autorisée de 100 Mo. Compressez-la avant de l’importer.',
+    );
+  }
+
+  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
+  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
+    throw new SubmissionHttpError(
+      400,
+      'Format non autorisé. Importez une vidéo MP4, MOV ou WebM (max 100 Mo).',
+    );
+  }
+
+  const cleanName = sanitizeFileName(rawFileName);
+  const storagePath = `${candidate.referenceCode}/${phase.id}/video-${vSlot}-${Date.now()}-${cleanName}`;
+
+  if (isSupabaseAdminConfigured()) {
+    await ensureSubmissionsBucket();
+    const admin = getSupabaseAdmin();
+    const { data, error } = await admin.storage
+      .from(SUBMISSIONS_BUCKET)
+      .createSignedUploadUrl(storagePath, { upsert: false });
+
+    if (error || !data?.token || !data?.signedUrl) {
+      throw new SubmissionHttpError(
+        502,
+        "Impossible de préparer l'envoi vers le stockage sécurisé.",
+      );
+    }
+
+    return {
+      uploadMode: 'supabase_signed',
+      storagePath: data.path || storagePath,
+      token: data.token,
+      signedUrl: data.signedUrl,
+      normalizedMimeType: normalizedMime,
+      maxBytes: MAX_UPLOAD_BYTES,
+    };
+  }
+
+  const uploadToken = signTokenPayload({
+    purpose: 'local-upload',
+    storagePath,
+    mimeType: normalizedMime,
+    maxSize: MAX_UPLOAD_BYTES,
+    exp: Date.now() + 20 * 60 * 1000,
+  });
+
+  return {
+    uploadMode: 'local_server',
+    storagePath,
+    token: uploadToken,
+    signedUrl: '/api/submissions/local-upload',
+    normalizedMimeType: normalizedMime,
+    maxBytes: MAX_UPLOAD_BYTES,
+  };
+}
+
+export async function completeAdminVideoUpload(input: {
+  registrationId: string;
+  phaseId: string;
+  videoSlot: 1 | 2;
+  storagePath: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}): Promise<{
+  submissionId: string;
+  access: AdminSubmissionAccess;
+}> {
+  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
+  if (!candidate) {
+    throw new SubmissionHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const phase = await getPhaseForSubmission(input.phaseId);
+  if (!phase) {
+    throw new SubmissionHttpError(404, 'Phase du concours introuvable.');
+  }
+
+  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
+  const storagePath = (input.storagePath || '').trim();
+  const expectedPrefix = `${candidate.referenceCode}/${phase.id}/`;
+  if (
+    !storagePath ||
+    !storagePath.startsWith(expectedPrefix) ||
+    storagePath.includes('..') ||
+    storagePath.slice(expectedPrefix.length).includes('/')
+  ) {
+    throw new SubmissionHttpError(400, 'Chemin de stockage invalide pour ce candidat.');
+  }
+
+  const rawFileName =
+    (input.fileName || '').trim() || storagePath.slice(expectedPrefix.length);
+  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
+  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
+    throw new SubmissionHttpError(
+      400,
+      'Format de vidéo non autorisé (MP4, MOV ou WebM requis).',
+    );
+  }
+
+  let storedSize = 0;
+  if (isSupabaseAdminConfigured()) {
+    const objectName = storagePath.slice(expectedPrefix.length);
+    const folder = `${candidate.referenceCode}/${phase.id}`;
+    const admin = getSupabaseAdmin();
+    const { data: listed, error: listErr } = await admin.storage
+      .from(SUBMISSIONS_BUCKET)
+      .list(folder, { limit: 100, search: objectName });
+
+    if (listErr) {
+      throw new SubmissionHttpError(
+        502,
+        'Impossible de confirmer la présence du fichier dans le stockage.',
+      );
+    }
+
+    const matchedObject = (listed || []).find((item) => item.name === objectName);
+    if (!matchedObject) {
+      throw new SubmissionHttpError(
+        400,
+        'La vidéo n’a pas encore été reçue dans le stockage. Relancez l’import.',
+      );
+    }
+
+    storedSize = Number(
+      (matchedObject.metadata as { size?: number } | null)?.size ?? input.sizeBytes ?? 0,
+    );
+    if (!Number.isFinite(storedSize) || storedSize <= 0 || storedSize > MAX_UPLOAD_BYTES) {
+      await admin.storage.from(SUBMISSIONS_BUCKET).remove([storagePath]).catch(() => {});
+      throw new SubmissionHttpError(
+        400,
+        'La taille de la vidéo importée est invalide ou dépasse 100 Mo.',
+      );
+    }
+  } else {
+    const diskPath = resolveSafeUploadDiskPath(storagePath);
+    let stat;
+    try {
+      stat = await fs.stat(diskPath);
+    } catch {
+      throw new SubmissionHttpError(
+        400,
+        'La vidéo n’a pas encore été reçue par le serveur. Relancez l’import.',
+      );
+    }
+    storedSize = stat.size;
+    if (!Number.isFinite(storedSize) || storedSize <= 0 || storedSize > MAX_UPLOAD_BYTES) {
+      await fs.unlink(diskPath).catch(() => {});
+      throw new SubmissionHttpError(
+        400,
+        'La taille de la vidéo importée est invalide ou dépasse 100 Mo.',
+      );
+    }
+  }
+
+  const previous = await getExistingSubmissionForCandidatePhase(candidate.id, phase.id);
+  const prevBundle = previous ? extractSubmissionBundle(previous) : null;
+
+  const safeDisplayName = rawFileName.slice(0, 180);
+  const nowIso = new Date().toISOString();
+  const newVideoSlot: VideoSlotSubmission = {
+    storagePath,
+    fileName: safeDisplayName,
+    mimeType: normalizedMime,
+    sizeBytes: storedSize,
+    status: 'validated',
+    note:
+      vSlot === 1
+        ? prevBundle?.video1?.note || ''
+        : prevBundle?.video2?.note || '',
+    uploadedAt: nowIso,
+  };
+
+  const nextBundle: DualTextSubmissionPayload = {
+    __ucaepDualText: 1,
+    text1: prevBundle?.text1 || '',
+    text2: prevBundle?.text2 || '',
+    text1Status: prevBundle?.text1Status || 'received',
+    text2Status: prevBundle?.text2Status || 'received',
+    text1Note: prevBundle?.text1Note || '',
+    text2Note: prevBundle?.text2Note || '',
+    video1: vSlot === 1 ? newVideoSlot : prevBundle?.video1 || null,
+    video2: vSlot === 2 ? newVideoSlot : prevBundle?.video2 || null,
+  };
+
+  const savedRow = await persistSubmissionBundleRow({
+    previous,
+    registrationId: candidate.id,
+    phaseId: phase.id,
+    bundle: nextBundle,
+  });
+
+  const oldSlotPath =
+    vSlot === 1 ? prevBundle?.video1?.storagePath : prevBundle?.video2?.storagePath;
+  if (oldSlotPath && oldSlotPath !== storagePath) {
+    await deleteStoredFileIfExists(oldSlotPath);
+  }
+
+  const access = await getAdminSubmissionAccess(savedRow.id);
+  return {
+    submissionId: savedRow.id,
+    access,
+  };
 }
 
 export function isSubmissionHttpError(err: unknown): err is SubmissionHttpError {

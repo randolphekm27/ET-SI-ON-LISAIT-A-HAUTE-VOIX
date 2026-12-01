@@ -5,6 +5,8 @@ import {
   ArrowUpRight,
   Award,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Download,
   Edit3,
@@ -30,6 +32,7 @@ import {
   Smartphone,
   Trash2,
   Unlock,
+  Upload,
   UserX,
   Video,
   X,
@@ -40,11 +43,14 @@ import { formatFrenchDate, usePageSeo } from '../lib/format';
 import { useSiteConfig } from '../lib/site-config';
 import {
   SUPABASE_FREE_QUOTA_BYTES,
+  VIDEO_ACCEPT_ATTRIBUTE,
   findGluedTextIssue,
   formatFileSize,
   getPhaseTextSlotLabels,
   getPhaseVideoSlotLabels,
+  validateSubmissionFileClient,
 } from '../lib/submissions-config';
+import { uploadFileToSignedStorageUrl } from '../lib/supabase';
 import type {
   AdminStorageStats,
   AdminSubmissionAccess,
@@ -225,6 +231,20 @@ export function GestionPage() {
     comments: PublicEncouragementComment[];
   } | null>(null);
   const [deletingCommentId, setDeletingCommentId] = useState<string | null>(null);
+  const [inspectUploadSlot, setInspectUploadSlot] = useState<1 | 2 | null>(null);
+  const [inspectUploadProgress, setInspectUploadProgress] = useState<number | null>(null);
+  const [inspectUploadError, setInspectUploadError] = useState('');
+
+  // Modale dédiée : Importer / réimporter Vidéo 1 & Vidéo 2 par candidat puis mettre en ligne
+  const [videoManagerOpen, setVideoManagerOpen] = useState(false);
+  const [videoManagerRegId, setVideoManagerRegId] = useState('');
+  const [videoManagerPhaseId, setVideoManagerPhaseId] = useState<'phase-1' | 'phase-2'>('phase-1');
+  const [videoManagerAccess, setVideoManagerAccess] = useState<AdminSubmissionAccess | null>(null);
+  const [videoManagerLoading, setVideoManagerLoading] = useState(false);
+  const [videoManagerUploadSlot, setVideoManagerUploadSlot] = useState<1 | 2 | null>(null);
+  const [videoManagerProgress, setVideoManagerProgress] = useState<number | null>(null);
+  const [videoManagerError, setVideoManagerError] = useState('');
+
   const [phaseDeadlines, setPhaseDeadlines] = useState<Record<string, string>>({});
   const [phaseSavingId, setPhaseSavingId] = useState<string | null>(null);
   const [phaseActionError, setPhaseActionError] = useState('');
@@ -956,6 +976,180 @@ export function GestionPage() {
       );
     } finally {
       setDeletingCommentId(null);
+    }
+  }
+
+  async function performAdminVideoUpload(params: {
+    registrationId: string;
+    phaseId: string;
+    slot: 1 | 2;
+    file: File;
+    onProgress: (pct: number) => void;
+  }): Promise<{ submissionId: string; access: AdminSubmissionAccess }> {
+    const check = validateSubmissionFileClient(params.file, { videoOnly: true });
+    if (check.ok === false) {
+      throw new Error(check.error);
+    }
+
+    params.onProgress(2);
+    const init = await fetchApiJson<{
+      uploadMode: 'supabase_signed' | 'local_server';
+      storagePath: string;
+      token: string;
+      signedUrl: string;
+      normalizedMimeType: string;
+    }>('/api/admin/submissions/video-init', {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        registrationId: params.registrationId,
+        phaseId: params.phaseId,
+        videoSlot: params.slot,
+        fileName: params.file.name,
+        mimeType: check.mimeType,
+        sizeBytes: params.file.size,
+      }),
+    });
+
+    await uploadFileToSignedStorageUrl({
+      path: init.storagePath,
+      token: init.token,
+      signedUrl: init.signedUrl,
+      uploadMode: init.uploadMode,
+      file: params.file,
+      contentType: init.normalizedMimeType || check.mimeType,
+      onProgress: params.onProgress,
+    });
+
+    const completed = await fetchApiJson<{
+      ok: boolean;
+      submissionId: string;
+      access: AdminSubmissionAccess;
+    }>('/api/admin/submissions/video-complete', {
+      method: 'POST',
+      headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        registrationId: params.registrationId,
+        phaseId: params.phaseId,
+        videoSlot: params.slot,
+        storagePath: init.storagePath,
+        fileName: params.file.name,
+        mimeType: init.normalizedMimeType || check.mimeType,
+        sizeBytes: params.file.size,
+      }),
+    });
+
+    params.onProgress(100);
+    await loadSubmissions();
+    return {
+      submissionId: completed.submissionId,
+      access: completed.access,
+    };
+  }
+
+  async function handleInspectSlotUpload(slot: 1 | 2, file: File | null) {
+    if (!file || !inspectingItem) return;
+    setInspectUploadSlot(slot);
+    setInspectUploadProgress(0);
+    setInspectUploadError('');
+    try {
+      const result = await performAdminVideoUpload({
+        registrationId: inspectingItem.registrationId,
+        phaseId: inspectingItem.phaseId,
+        slot,
+        file,
+        onProgress: (pct) => setInspectUploadProgress(pct),
+      });
+      setInspectingAccess(result.access);
+      setNotice(`Vidéo ${slot} importée pour ${inspectingItem.candidateName}.`);
+    } catch (err) {
+      setInspectUploadError(
+        err instanceof Error
+          ? err.message
+          : `Impossible d'importer la Vidéo ${slot}.`,
+      );
+    } finally {
+      setInspectUploadSlot(null);
+      setInspectUploadProgress(null);
+    }
+  }
+
+  async function loadVideoManagerCandidateAccess(
+    registrationId: string,
+    phaseId: 'phase-1' | 'phase-2',
+    submissionList: AdminSubmissionItem[] = submissions,
+  ) {
+    setVideoManagerAccess(null);
+    setVideoManagerError('');
+    if (!registrationId) return;
+    const matched = submissionList.find(
+      (s) => s.registrationId === registrationId && s.phaseId === phaseId,
+    );
+    if (!matched) {
+      return;
+    }
+    setVideoManagerLoading(true);
+    try {
+      const access = await fetchApiJson<AdminSubmissionAccess>(
+        `/api/admin/submissions/${matched.id}/download`,
+        { headers: buildAuthHeaders() },
+      );
+      setVideoManagerAccess(access);
+    } catch (err) {
+      setVideoManagerError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de charger les vidéos de ce candidat.',
+      );
+    } finally {
+      setVideoManagerLoading(false);
+    }
+  }
+
+  function openCandidateVideoManager(
+    registrationId?: string,
+    phaseId: 'phase-1' | 'phase-2' = 'phase-1',
+  ) {
+    const eligible = (data?.registrations || []).filter(
+      (r) => r.progression?.decision !== 'eliminated',
+    );
+    const targetRegId = registrationId || eligible[0]?.id || '';
+    setVideoManagerRegId(targetRegId);
+    setVideoManagerPhaseId(phaseId);
+    setVideoManagerError('');
+    setVideoManagerUploadSlot(null);
+    setVideoManagerProgress(null);
+    setVideoManagerOpen(true);
+    void loadVideoManagerCandidateAccess(targetRegId, phaseId);
+  }
+
+  async function handleManagerSlotUpload(slot: 1 | 2, file: File | null) {
+    if (!file || !videoManagerRegId) return;
+    setVideoManagerUploadSlot(slot);
+    setVideoManagerProgress(0);
+    setVideoManagerError('');
+    try {
+      const result = await performAdminVideoUpload({
+        registrationId: videoManagerRegId,
+        phaseId: videoManagerPhaseId,
+        slot,
+        file,
+        onProgress: (pct) => setVideoManagerProgress(pct),
+      });
+      setVideoManagerAccess(result.access);
+      const reg = data?.registrations.find((r) => r.id === videoManagerRegId);
+      setNotice(
+        `Vidéo ${slot} importée pour ${reg ? `${reg.firstName} ${reg.lastName}` : 'le candidat'}.`,
+      );
+    } catch (err) {
+      setVideoManagerError(
+        err instanceof Error
+          ? err.message
+          : `Impossible d'importer la Vidéo ${slot}.`,
+      );
+    } finally {
+      setVideoManagerUploadSlot(null);
+      setVideoManagerProgress(null);
     }
   }
 
@@ -3386,6 +3580,24 @@ export function GestionPage() {
                                   <span>Note &amp; Décision</span>
                                 </button>
 
+                                {!isEliminated && (
+                                  <button
+                                    type="button"
+                                    disabled={isSavingThis || isDeletingThis}
+                                    onClick={() =>
+                                      openCandidateVideoManager(
+                                        r.id,
+                                        phaseId === 'phase-2' ? 'phase-2' : 'phase-1',
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-sm border border-ucaep-gold/60 bg-[#F7E6C8]/35 text-ucaep-brown hover:bg-[#F7E6C8]/65 transition-colors disabled:opacity-50 whitespace-nowrap"
+                                    title="Importer Vidéo 1 & Vidéo 2 et mettre en ligne"
+                                  >
+                                    <Upload className="w-3.5 h-3.5" />
+                                    <span>Vidéos</span>
+                                  </button>
+                                )}
+
                                 {isEliminated ? (
                                   <button
                                     type="button"
@@ -4054,7 +4266,16 @@ export function GestionPage() {
                 </select>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => openCandidateVideoManager()}
+                  disabled={!data?.registrations?.length}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-sm bg-ucaep-gold text-ucaep-ink hover:bg-[#c38c2d] disabled:opacity-40 whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>Importer des vidéos</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => loadSubmissions()}
@@ -4881,8 +5102,55 @@ export function GestionPage() {
                                         </>
                                       ) : (
                                         <p className="text-xs text-ucaep-ink/65 italic">
-                                          Le candidat n&apos;a pas encore déposé la Vidéo {slot}.
+                                          Aucune Vidéo {slot} enregistrée pour le moment.
                                         </p>
+                                      )}
+
+                                      {/* IMPORT / REMPLACEMENT DIRECT PAR L'ADMINISTRATEUR */}
+                                      <div className="pt-3 border-t border-ucaep-brown/12 flex flex-wrap items-center justify-between gap-2">
+                                        <label
+                                          className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-sm border transition-colors cursor-pointer ${
+                                            inspectUploadSlot === slot
+                                              ? 'bg-ucaep-paper border-ucaep-brown/20 text-ucaep-brown/60 cursor-wait'
+                                              : 'bg-white border-ucaep-gold/70 text-ucaep-brown hover:bg-[#F7E6C8]/35'
+                                          }`}
+                                        >
+                                          <Upload className="w-3.5 h-3.5" />
+                                          <span>
+                                            {inspectUploadSlot === slot
+                                              ? `Envoi Vidéo ${slot} (${inspectUploadProgress ?? 0} %)...`
+                                              : vData
+                                                ? `Remplacer la Vidéo ${slot}`
+                                                : `Importer la Vidéo ${slot}`}
+                                          </span>
+                                          <input
+                                            type="file"
+                                            accept={VIDEO_ACCEPT_ATTRIBUTE}
+                                            disabled={inspectUploadSlot !== null}
+                                            onChange={(e) => {
+                                              const file = e.target.files?.[0] || null;
+                                              void handleInspectSlotUpload(slot, file);
+                                              e.target.value = '';
+                                            }}
+                                            className="sr-only"
+                                          />
+                                        </label>
+
+                                        {inspectUploadSlot === slot &&
+                                          inspectUploadProgress !== null && (
+                                            <div className="flex-1 min-w-[140px] max-w-xs h-2 bg-ucaep-brown/15 rounded-sm overflow-hidden">
+                                              <div
+                                                className="h-full bg-ucaep-gold transition-all duration-150"
+                                                style={{
+                                                  width: `${Math.min(100, Math.max(4, inspectUploadProgress))}%`,
+                                                }}
+                                              />
+                                            </div>
+                                          )}
+                                      </div>
+
+                                      {inspectUploadError && inspectUploadSlot === null && (
+                                        <p className="text-xs text-red-800">{inspectUploadError}</p>
                                       )}
                                     </div>
                                   );
@@ -5536,6 +5804,367 @@ export function GestionPage() {
           </div>
         </div>
       )}
+
+      {/* MODALE IMPORT & MISE EN LIGNE VIDÉO PAR CANDIDAT */}
+      {videoManagerOpen && (() => {
+        const eligibleCandidates = (data?.registrations || []).filter(
+          (r) => r.progression?.decision !== 'eliminated',
+        );
+        const currentIdx = eligibleCandidates.findIndex(
+          (r) => r.id === videoManagerRegId,
+        );
+        const selectedCandidate =
+          currentIdx >= 0 ? eligibleCandidates[currentIdx] : eligibleCandidates[0] || null;
+        const matchedSubmission = selectedCandidate
+          ? submissions.find(
+              (s) =>
+                s.registrationId === selectedCandidate.id &&
+                s.phaseId === videoManagerPhaseId,
+            ) || null
+          : null;
+        const slotLabels = getPhaseVideoSlotLabels(videoManagerPhaseId);
+        const hasAnyVideo = Boolean(
+          videoManagerAccess?.video1 ||
+            videoManagerAccess?.video2 ||
+            matchedSubmission?.video1Name ||
+            matchedSubmission?.video2Name,
+        );
+
+        const moveToCandidate = (nextIdx: number) => {
+          const target = eligibleCandidates[nextIdx];
+          if (!target) return;
+          setVideoManagerRegId(target.id);
+          setVideoManagerError('');
+          void loadVideoManagerCandidateAccess(target.id, videoManagerPhaseId);
+        };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Importer et mettre en ligne les vidéos d'un candidat"
+            className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          >
+            <div className="w-full max-w-4xl bg-white border border-ucaep-brown/20 rounded-sm shadow-2xl overflow-hidden my-6">
+              <div className="px-6 py-4 bg-ucaep-paper border-b border-ucaep-brown/15 flex items-start justify-between gap-4">
+                <div className="space-y-0.5">
+                  <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
+                    Import direct administrateur · Vidéo 1 &amp; Vidéo 2
+                  </p>
+                  <h3 className="font-serif text-2xl font-semibold text-ucaep-brown">
+                    Réimporter les vidéos &amp; mettre en ligne
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setVideoManagerOpen(false)}
+                  aria-label="Fermer"
+                  className="p-1.5 text-ucaep-brown/70 hover:text-ucaep-brown rounded-sm"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-6 max-h-[78vh] overflow-y-auto">
+                {/* SÉLECTEUR CANDIDAT + NAVIGATION RAPIDE */}
+                <div className="p-4 bg-ucaep-paper/65 border border-ucaep-brown/15 rounded-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                  <div className="md:col-span-6 space-y-1">
+                    <label
+                      htmlFor="vm-candidate"
+                      className="block text-[11px] font-semibold uppercase tracking-wider text-ucaep-brown"
+                    >
+                      Candidat ({currentIdx >= 0 ? currentIdx + 1 : 0}/{eligibleCandidates.length})
+                    </label>
+                    <select
+                      id="vm-candidate"
+                      value={selectedCandidate?.id || ''}
+                      disabled={videoManagerUploadSlot !== null}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setVideoManagerRegId(nextId);
+                        void loadVideoManagerCandidateAccess(nextId, videoManagerPhaseId);
+                      }}
+                      className="w-full px-3 py-2 text-sm font-medium bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold"
+                    >
+                      {eligibleCandidates.map((cand) => (
+                        <option key={cand.id} value={cand.id}>
+                          {cand.firstName} {cand.lastName} ({cand.referenceCode})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-3 space-y-1">
+                    <label
+                      htmlFor="vm-phase"
+                      className="block text-[11px] font-semibold uppercase tracking-wider text-ucaep-brown"
+                    >
+                      Phase
+                    </label>
+                    <select
+                      id="vm-phase"
+                      value={videoManagerPhaseId}
+                      disabled={videoManagerUploadSlot !== null}
+                      onChange={(e) => {
+                        const nextPhase =
+                          e.target.value === 'phase-2' ? 'phase-2' : 'phase-1';
+                        setVideoManagerPhaseId(nextPhase);
+                        if (selectedCandidate) {
+                          void loadVideoManagerCandidateAccess(
+                            selectedCandidate.id,
+                            nextPhase,
+                          );
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-sm font-medium bg-white border border-ucaep-brown/25 rounded-sm focus:outline-none focus:border-ucaep-gold"
+                    >
+                      <option value="phase-1">Phase 01 · La Plume</option>
+                      <option value="phase-2">Phase 02 · La Connaissance</option>
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-3 flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      disabled={currentIdx <= 0 || videoManagerUploadSlot !== null}
+                      onClick={() => moveToCandidate(currentIdx - 1)}
+                      className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper disabled:opacity-40"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      <span>Préc.</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        currentIdx < 0 ||
+                        currentIdx >= eligibleCandidates.length - 1 ||
+                        videoManagerUploadSlot !== null
+                      }
+                      onClick={() => moveToCandidate(currentIdx + 1)}
+                      className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper disabled:opacity-40"
+                    >
+                      <span>Suiv.</span>
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {videoManagerError && (
+                  <div
+                    role="alert"
+                    className="p-3.5 bg-red-50 border border-red-300 rounded-sm text-xs text-red-900 flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{videoManagerError}</span>
+                  </div>
+                )}
+
+                {!selectedCandidate ? (
+                  <p className="text-sm text-ucaep-ink/70">
+                    Aucun candidat éligible disponible.
+                  </p>
+                ) : videoManagerLoading ? (
+                  <div className="py-10 text-center text-sm text-ucaep-ink/70">
+                    Chargement du dossier de {selectedCandidate.firstName}{' '}
+                    {selectedCandidate.lastName}...
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {([1, 2] as const).map((slot) => {
+                      const vData =
+                        slot === 1
+                          ? videoManagerAccess?.video1
+                          : videoManagerAccess?.video2;
+                      const slotTitle =
+                        slot === 1 ? slotLabels.slot1Title : slotLabels.slot2Title;
+                      const isUploadingThis = videoManagerUploadSlot === slot;
+
+                      return (
+                        <div
+                          key={slot}
+                          className="p-5 bg-ucaep-paper/45 border border-ucaep-brown/20 rounded-sm space-y-4 flex flex-col justify-between"
+                        >
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-2 border-b border-ucaep-brown/12 pb-2.5">
+                              <div>
+                                <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-ucaep-green">
+                                  Vidéo {slot} sur 2
+                                </p>
+                                <h4 className="font-serif text-base font-semibold text-ucaep-brown">
+                                  {slotTitle}
+                                </h4>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 text-[11px] font-semibold border rounded-sm shrink-0 ${
+                                  vData
+                                    ? 'bg-emerald-50 text-emerald-900 border-emerald-300'
+                                    : 'bg-white text-ucaep-ink/60 border-ucaep-brown/20'
+                                }`}
+                              >
+                                {vData ? 'Prête' : 'Vide'}
+                              </span>
+                            </div>
+
+                            {vData ? (
+                              <div className="space-y-2">
+                                {vData.signedUrl && (
+                                  <video
+                                    controls
+                                    preload="metadata"
+                                    src={vData.signedUrl}
+                                    className="w-full max-h-48 bg-black rounded-sm"
+                                  />
+                                )}
+                                <p className="text-[11px] text-ucaep-ink/75 truncate tabular-nums">
+                                  <strong className="text-ucaep-brown">
+                                    {vData.fileName}
+                                  </strong>{' '}
+                                  · {formatFileSize(vData.sizeBytes)}
+                                </p>
+                              </div>
+                            ) : (
+                              <div className="py-8 px-4 bg-white border border-dashed border-ucaep-brown/25 rounded-sm text-center text-xs text-ucaep-ink/60">
+                                Aucune Vidéo {slot} importée pour ce candidat.
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="space-y-2 pt-2">
+                            <label
+                              className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-sm border transition-colors cursor-pointer ${
+                                isUploadingThis
+                                  ? 'bg-ucaep-paper border-ucaep-brown/25 text-ucaep-brown/65 cursor-wait'
+                                  : vData
+                                    ? 'bg-white border-ucaep-brown/30 text-ucaep-brown hover:border-ucaep-gold'
+                                    : 'bg-ucaep-brown text-ucaep-paper border-ucaep-brown hover:bg-[#3a1f16]'
+                              }`}
+                            >
+                              <Upload className="w-3.5 h-3.5" />
+                              <span>
+                                {isUploadingThis
+                                  ? `Import Vidéo ${slot} (${videoManagerProgress ?? 0} %)...`
+                                  : vData
+                                    ? `Remplacer la Vidéo ${slot}`
+                                    : `Importer la Vidéo ${slot}`}
+                              </span>
+                              <input
+                                type="file"
+                                accept={VIDEO_ACCEPT_ATTRIBUTE}
+                                disabled={videoManagerUploadSlot !== null}
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0] || null;
+                                  void handleManagerSlotUpload(slot, file);
+                                  e.target.value = '';
+                                }}
+                                className="sr-only"
+                              />
+                            </label>
+
+                            {isUploadingThis && videoManagerProgress !== null && (
+                              <div className="w-full h-2 bg-ucaep-brown/15 rounded-sm overflow-hidden">
+                                <div
+                                  className="h-full bg-ucaep-gold transition-all duration-150"
+                                  style={{
+                                    width: `${Math.min(100, Math.max(4, videoManagerProgress))}%`,
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* BARRE DE PUBLICATION FINALE */}
+                {selectedCandidate && (
+                  <div className="p-4 bg-ucaep-paper border border-ucaep-brown/20 rounded-sm flex flex-wrap items-center justify-between gap-3">
+                    <div className="space-y-0.5 text-xs">
+                      <p className="font-semibold text-ucaep-brown">
+                        {selectedCandidate.firstName} {selectedCandidate.lastName} ·{' '}
+                        <span className="font-mono">{selectedCandidate.referenceCode}</span>
+                      </p>
+                      <p className="text-ucaep-ink/75">
+                        {matchedSubmission?.publishedToGallery &&
+                        matchedSubmission.shortCode ? (
+                          <span className="text-ucaep-green font-semibold">
+                            En ligne sur le site (/v/{matchedSubmission.shortCode})
+                          </span>
+                        ) : hasAnyVideo ? (
+                          'Vidéos importées — prêtes à être mises en ligne.'
+                        ) : (
+                          'Importez au moins une vidéo (idéalement Vidéo 1 et Vidéo 2) pour publier.'
+                        )}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {matchedSubmission && hasAnyVideo && (
+                        <button
+                          type="button"
+                          disabled={
+                            publishingSubmissionId === matchedSubmission.id ||
+                            videoManagerUploadSlot !== null
+                          }
+                          onClick={() => handleTogglePublishSubmission(matchedSubmission)}
+                          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-sm border transition-colors disabled:opacity-50 whitespace-nowrap ${
+                            matchedSubmission.publishedToGallery
+                              ? 'bg-emerald-50 text-emerald-900 border-emerald-400 hover:bg-emerald-100'
+                              : 'bg-ucaep-gold text-ucaep-ink border-ucaep-gold hover:bg-[#c38c2d]'
+                          }`}
+                        >
+                          <Globe className="w-3.5 h-3.5" />
+                          <span>
+                            {publishingSubmissionId === matchedSubmission.id
+                              ? 'Mise à jour...'
+                              : matchedSubmission.publishedToGallery
+                                ? 'Retirer du site'
+                                : 'Mettre en ligne sur le site'}
+                          </span>
+                        </button>
+                      )}
+
+                      {matchedSubmission?.publishedToGallery &&
+                        matchedSubmission.shortCode && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCopyShortLink(
+                                matchedSubmission.id,
+                                matchedSubmission.shortCode!,
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-semibold rounded-sm border border-ucaep-brown/25 bg-white text-ucaep-brown hover:bg-ucaep-paper whitespace-nowrap"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>
+                              {copiedShortUrlId === matchedSubmission.id
+                                ? 'Lien copié'
+                                : `Copier /v/${matchedSubmission.shortCode}`}
+                            </span>
+                          </button>
+                        )}
+
+                      {currentIdx >= 0 && currentIdx < eligibleCandidates.length - 1 && (
+                        <button
+                          type="button"
+                          disabled={videoManagerUploadSlot !== null}
+                          onClick={() => moveToCandidate(currentIdx + 1)}
+                          className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-sm bg-ucaep-brown text-ucaep-paper hover:bg-[#3a1f16] disabled:opacity-45 whitespace-nowrap"
+                        >
+                          <span>Candidat suivant</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
