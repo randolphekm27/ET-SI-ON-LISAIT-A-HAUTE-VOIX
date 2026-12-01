@@ -1439,6 +1439,16 @@ export async function getRegistrationByIdViaSupabaseRest(
   return data?.[0] ? mapRegistrationFromRest(data[0]) : null;
 }
 
+export async function listRegistrationsViaSupabaseRest(): Promise<DbRegistrationRowLike[]> {
+  const admin = getSupabaseAdmin();
+  const { data, error } = await admin
+    .from('registrations')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error) throw new Error(error.message);
+  return (data || []).map(mapRegistrationFromRest);
+}
+
 export async function listPhasesViaSupabaseRest(): Promise<DbPhaseRowLike[]> {
   const admin = getSupabaseAdmin();
   const { data, error } = await admin

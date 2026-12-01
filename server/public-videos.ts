@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type express from 'express';
 import {
+  MAX_UPLOAD_BYTES,
+  isVideoMimeType,
+  normalizeSubmissionMimeType,
+} from '../src/lib/submissions-config.ts';
+import {
   getCandidateProgressionForRegistration,
   getCandidateProgressionsMap,
   persistSiteSettingValue,
@@ -9,16 +14,26 @@ import {
 } from './store.ts';
 import {
   createPublicVideoStreamUrl,
+  deleteStoredFileIfExists,
   extractSubmissionBundle,
+  fetchAllRegistrationsAndPhases,
   fetchAllSubmissionsWithRelations,
+  getRegistrationByIdForAdmin,
+  prepareAdminVideoStorageUpload,
+  resolveVideoSlotAccess,
+  sanitizeFileName,
+  verifyUploadedVideoInStorage,
+  type SubmissionUploadMode,
 } from './submissions.ts';
 import type {
+  AdminPublicShowcaseItem,
   CandidateEngagementRecord,
   PublicCandidateVideoItem,
   PublicEncouragementComment,
   PublicReactionKind,
   PublicVideoSlotPlayable,
   PublishedCandidateVideoEntry,
+  VideoSlotSubmission,
 } from '../src/types/competition';
 
 const PUBLIC_COOKIE_NAME = 'ucaep_vid';
@@ -203,6 +218,24 @@ function emptyReactionVotersMap(): Record<PublicReactionKind, string[]> {
   };
 }
 
+function normalizeStoredVideoSlot(raw: unknown): VideoSlotSubmission | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const s = raw as Partial<VideoSlotSubmission>;
+  if (!s.storagePath || typeof s.storagePath !== 'string') return null;
+  return {
+    storagePath: String(s.storagePath),
+    fileName: String(s.fileName || 'video.mp4'),
+    mimeType: String(s.mimeType || 'video/mp4'),
+    sizeBytes: Math.max(0, Number(s.sizeBytes || 0)),
+    status:
+      s.status === 'validated' || s.status === 'rejected' || s.status === 'received'
+        ? s.status
+        : 'validated',
+    note: typeof s.note === 'string' ? s.note : '',
+    uploadedAt: String(s.uploadedAt || new Date().toISOString()),
+  };
+}
+
 function normalizePublishedVideosMap(
   raw: unknown,
 ): Record<string, PublishedCandidateVideoEntry> {
@@ -211,15 +244,25 @@ function normalizePublishedVideosMap(
   for (const [regId, val] of Object.entries(raw as Record<string, unknown>)) {
     if (!val || typeof val !== 'object') continue;
     const item = val as Partial<PublishedCandidateVideoEntry>;
-    if (!item.submissionId || !item.phaseId || !item.shortCode) continue;
+    const publicVideo1 = normalizeStoredVideoSlot(item.publicVideo1);
+    const publicVideo2 = normalizeStoredVideoSlot(item.publicVideo2);
+    const submissionId =
+      typeof item.submissionId === 'string' && item.submissionId.trim()
+        ? item.submissionId.trim()
+        : null;
+    if (!item.shortCode) continue;
+    if (!submissionId && !publicVideo1 && !publicVideo2) continue;
+
     out[regId] = {
       registrationId: String(item.registrationId || regId),
-      submissionId: String(item.submissionId),
-      phaseId: String(item.phaseId),
+      submissionId,
+      phaseId: String(item.phaseId || 'phase-1'),
       shortCode: String(item.shortCode).trim().toLowerCase(),
       published: Boolean(item.published),
       publishedAt: String(item.publishedAt || new Date().toISOString()),
       updatedAt: String(item.updatedAt || new Date().toISOString()),
+      ...(publicVideo1 ? { publicVideo1 } : {}),
+      ...(publicVideo2 ? { publicVideo2 } : {}),
     };
   }
   return out;
@@ -363,6 +406,8 @@ export async function setAdminSubmissionPublication(input: {
       published: input.published,
       publishedAt: input.published ? prev?.publishedAt || nowIso : prev?.publishedAt || nowIso,
       updatedAt: nowIso,
+      ...(prev?.publicVideo1 ? { publicVideo1: prev.publicVideo1 } : {}),
+      ...(prev?.publicVideo2 ? { publicVideo2: prev.publicVideo2 } : {}),
     };
 
     const nextMap = { ...currentMap, [registration.id]: entry };
@@ -394,6 +439,388 @@ export async function unpublishCandidateByRegistrationId(
   });
 }
 
+export interface AdminPublicShowcaseSummary {
+  registrationId: string;
+  published: boolean;
+  shortCode: string | null;
+  hasVideo1: boolean;
+  hasVideo2: boolean;
+  video1Name: string | null;
+  video2Name: string | null;
+  heartsCount: number;
+  reactionsTotal: number;
+  commentsCount: number;
+}
+
+export async function listAdminPublicShowcaseSummaries(): Promise<{
+  items: Record<string, AdminPublicShowcaseSummary>;
+}> {
+  const [rawPublished, rawEngagement] = await Promise.all([
+    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    ),
+    readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+      'videoEngagement',
+      {},
+    ),
+  ]);
+  const pubMap = normalizePublishedVideosMap(rawPublished);
+  const engMap = normalizeEngagementMap(rawEngagement);
+
+  const items: Record<string, AdminPublicShowcaseSummary> = {};
+  for (const [regId, entry] of Object.entries(pubMap)) {
+    const eng = engMap[regId];
+    const reactionsTotal = eng?.reactions
+      ? Number(eng.reactions.bravo || 0) +
+        Number(eng.reactions.eloquent || 0) +
+        Number(eng.reactions.inspirant || 0) +
+        Number(eng.reactions.coup_de_coeur || 0)
+      : 0;
+    items[regId] = {
+      registrationId: regId,
+      published: Boolean(entry.published),
+      shortCode: entry.shortCode || null,
+      hasVideo1: Boolean(entry.publicVideo1),
+      hasVideo2: Boolean(entry.publicVideo2),
+      video1Name: entry.publicVideo1?.fileName || null,
+      video2Name: entry.publicVideo2?.fileName || null,
+      heartsCount: Number(eng?.heartsCount || 0),
+      reactionsTotal,
+      commentsCount: Array.isArray(eng?.comments) ? eng.comments.length : 0,
+    };
+  }
+
+  return { items };
+}
+
+export async function getAdminPublicShowcaseForCandidate(
+  registrationId: string,
+): Promise<AdminPublicShowcaseItem> {
+  const cleanId = (registrationId || '').trim();
+  const candidate = await getRegistrationByIdForAdmin(cleanId);
+  if (!candidate) {
+    throw new PublicVideoHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const [rawPublished, rawEngagement, progression] = await Promise.all([
+    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    ),
+    readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+      'videoEngagement',
+      {},
+    ),
+    getCandidateProgressionForRegistration(cleanId),
+  ]);
+
+  const pubMap = normalizePublishedVideosMap(rawPublished);
+  const engMap = normalizeEngagementMap(rawEngagement);
+  const entry = pubMap[cleanId];
+  const eng = engMap[cleanId];
+
+  const [publicVideo1, publicVideo2] = await Promise.all([
+    resolveVideoSlotAccess(entry?.publicVideo1),
+    resolveVideoSlotAccess(entry?.publicVideo2),
+  ]);
+
+  const reactionsTotal = eng?.reactions
+    ? Number(eng.reactions.bravo || 0) +
+      Number(eng.reactions.eloquent || 0) +
+      Number(eng.reactions.inspirant || 0) +
+      Number(eng.reactions.coup_de_coeur || 0)
+    : 0;
+
+  return {
+    registrationId: candidate.id,
+    referenceCode: candidate.referenceCode,
+    candidateName: `${candidate.firstName} ${candidate.lastName}`,
+    department: candidate.department,
+    studyLevel: candidate.studyLevel,
+    phaseId: entry?.phaseId || progression?.currentPhaseId || 'phase-1',
+    shortCode: entry?.shortCode || null,
+    published: Boolean(entry?.published),
+    publishedAt: entry?.publishedAt || null,
+    publicVideo1,
+    publicVideo2,
+    heartsCount: Number(eng?.heartsCount || 0),
+    reactionsTotal,
+    commentsCount: Array.isArray(eng?.comments) ? eng.comments.length : 0,
+  };
+}
+
+export async function initAdminPublicVideoUpload(input: {
+  registrationId: string;
+  videoSlot: 1 | 2;
+  fileName: string;
+  mimeType?: string;
+  sizeBytes: number;
+}): Promise<{
+  uploadMode: SubmissionUploadMode;
+  storagePath: string;
+  token: string;
+  signedUrl: string;
+  normalizedMimeType: string;
+  maxBytes: number;
+}> {
+  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
+  if (!candidate) {
+    throw new PublicVideoHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const progression = await getCandidateProgressionForRegistration(candidate.id);
+  if (progression?.decision === 'eliminated') {
+    throw new PublicVideoHttpError(
+      400,
+      'Ce candidat a été déclaré non admis : ses vidéos ne peuvent pas être mises en ligne.',
+    );
+  }
+
+  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
+  const rawFileName = (input.fileName || '').trim();
+  const sizeBytes = Number(input.sizeBytes);
+  if (!rawFileName) {
+    throw new PublicVideoHttpError(400, 'Le nom du fichier vidéo est obligatoire.');
+  }
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    throw new PublicVideoHttpError(400, 'Ce fichier semble vide (0 octet).');
+  }
+  if (sizeBytes > MAX_UPLOAD_BYTES) {
+    throw new PublicVideoHttpError(
+      400,
+      'Cette vidéo dépasse la limite autorisée de 100 Mo. Compressez-la avant de l’importer.',
+    );
+  }
+
+  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
+  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
+    throw new PublicVideoHttpError(
+      400,
+      'Format non autorisé. Importez une vidéo MP4, MOV ou WebM (max 100 Mo).',
+    );
+  }
+
+  const cleanName = sanitizeFileName(rawFileName);
+  const storagePath = `${candidate.referenceCode}/public-showcase/video-${vSlot}-${Date.now()}-${cleanName}`;
+
+  return prepareAdminVideoStorageUpload({
+    storagePath,
+    mimeType: normalizedMime,
+  });
+}
+
+export async function completeAdminPublicVideoUpload(input: {
+  registrationId: string;
+  videoSlot: 1 | 2;
+  storagePath: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}): Promise<AdminPublicShowcaseItem> {
+  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
+  if (!candidate) {
+    throw new PublicVideoHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
+  const storagePath = (input.storagePath || '').trim();
+  const expectedPrefix = `${candidate.referenceCode}/public-showcase/`;
+  if (
+    !storagePath ||
+    !storagePath.startsWith(expectedPrefix) ||
+    storagePath.includes('..') ||
+    storagePath.slice(expectedPrefix.length).includes('/')
+  ) {
+    throw new PublicVideoHttpError(
+      400,
+      'Chemin de stockage invalide pour la galerie publique de ce candidat.',
+    );
+  }
+
+  const objectName = storagePath.slice(expectedPrefix.length);
+  const folder = `${candidate.referenceCode}/public-showcase`;
+  const rawFileName = (input.fileName || '').trim() || objectName;
+  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
+  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
+    throw new PublicVideoHttpError(
+      400,
+      'Format de vidéo non autorisé (MP4, MOV ou WebM requis).',
+    );
+  }
+
+  const storedSize = await verifyUploadedVideoInStorage({
+    folder,
+    objectName,
+    storagePath,
+    fallbackSizeBytes: input.sizeBytes,
+  });
+
+  const progression = await getCandidateProgressionForRegistration(candidate.id);
+  const safeDisplayName = rawFileName.slice(0, 180);
+  const nowIso = new Date().toISOString();
+  const newVideoSlot: VideoSlotSubmission = {
+    storagePath,
+    fileName: safeDisplayName,
+    mimeType: normalizedMime,
+    sizeBytes: storedSize,
+    status: 'validated',
+    note: '',
+    uploadedAt: nowIso,
+  };
+
+  let oldPublicPath: string | null = null;
+
+  await withSiteSettingWriteLock('publishedVideos', async () => {
+    const raw = await readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    );
+    const currentMap = normalizePublishedVideosMap(raw);
+    const prev = currentMap[candidate.id];
+    const shortCode = deriveCandidateShortCode(
+      candidate.referenceCode,
+      currentMap,
+      candidate.id,
+    );
+
+    oldPublicPath =
+      vSlot === 1
+        ? prev?.publicVideo1?.storagePath || null
+        : prev?.publicVideo2?.storagePath || null;
+
+    const entry: PublishedCandidateVideoEntry = {
+      registrationId: candidate.id,
+      submissionId: prev?.submissionId || null,
+      phaseId: prev?.phaseId || progression?.currentPhaseId || 'phase-1',
+      shortCode,
+      published: Boolean(prev?.published),
+      publishedAt: prev?.publishedAt || nowIso,
+      updatedAt: nowIso,
+      publicVideo1: vSlot === 1 ? newVideoSlot : prev?.publicVideo1 || null,
+      publicVideo2: vSlot === 2 ? newVideoSlot : prev?.publicVideo2 || null,
+    };
+
+    await persistSiteSettingValue('publishedVideos', {
+      ...currentMap,
+      [candidate.id]: entry,
+    });
+  });
+
+  if (oldPublicPath && oldPublicPath !== storagePath) {
+    await deleteStoredFileIfExists(oldPublicPath);
+  }
+
+  return getAdminPublicShowcaseForCandidate(candidate.id);
+}
+
+export async function deleteAdminPublicVideoSlot(
+  registrationId: string,
+  videoSlot: 1 | 2,
+): Promise<AdminPublicShowcaseItem> {
+  const candidate = await getRegistrationByIdForAdmin(registrationId);
+  if (!candidate) {
+    throw new PublicVideoHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  let removedPath: string | null = null;
+
+  await withSiteSettingWriteLock('publishedVideos', async () => {
+    const raw = await readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    );
+    const currentMap = normalizePublishedVideosMap(raw);
+    const prev = currentMap[candidate.id];
+    if (!prev) return;
+
+    removedPath =
+      videoSlot === 1
+        ? prev.publicVideo1?.storagePath || null
+        : prev.publicVideo2?.storagePath || null;
+
+    const nextV1 = videoSlot === 1 ? null : prev.publicVideo1 || null;
+    const nextV2 = videoSlot === 2 ? null : prev.publicVideo2 || null;
+
+    const nextMap = { ...currentMap };
+    if (!nextV1 && !nextV2 && !prev.submissionId) {
+      delete nextMap[candidate.id];
+    } else {
+      nextMap[candidate.id] = {
+        ...prev,
+        publicVideo1: nextV1,
+        publicVideo2: nextV2,
+        published: Boolean(nextV1 || nextV2) ? prev.published : false,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    await persistSiteSettingValue('publishedVideos', nextMap);
+  });
+
+  if (removedPath) {
+    await deleteStoredFileIfExists(removedPath);
+  }
+
+  return getAdminPublicShowcaseForCandidate(candidate.id);
+}
+
+export async function setCandidatePublicPublication(input: {
+  registrationId: string;
+  published: boolean;
+}): Promise<AdminPublicShowcaseItem> {
+  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
+  if (!candidate) {
+    throw new PublicVideoHttpError(404, 'Candidat inscrit introuvable.');
+  }
+
+  const progression = await getCandidateProgressionForRegistration(candidate.id);
+  if (input.published && progression?.decision === 'eliminated') {
+    throw new PublicVideoHttpError(
+      400,
+      'Ce candidat a été déclaré non admis : ses vidéos ne peuvent pas être mises en ligne.',
+    );
+  }
+
+  await withSiteSettingWriteLock('publishedVideos', async () => {
+    const raw = await readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    );
+    const currentMap = normalizePublishedVideosMap(raw);
+    const prev = currentMap[candidate.id];
+    const hasPublicSlots = Boolean(prev?.publicVideo1 || prev?.publicVideo2);
+
+    if (input.published && !hasPublicSlots && !prev?.submissionId) {
+      throw new PublicVideoHttpError(
+        400,
+        'Importez d’abord au moins une vidéo (Vidéo 1 ou Vidéo 2) pour ce candidat avant de mettre en ligne.',
+      );
+    }
+
+    if (!prev) {
+      throw new PublicVideoHttpError(
+        400,
+        'Importez d’abord au moins une vidéo (Vidéo 1 ou Vidéo 2) pour ce candidat.',
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const entry: PublishedCandidateVideoEntry = {
+      ...prev,
+      published: Boolean(input.published),
+      publishedAt: input.published ? prev.publishedAt || nowIso : prev.publishedAt || nowIso,
+      updatedAt: nowIso,
+    };
+
+    await persistSiteSettingValue('publishedVideos', {
+      ...currentMap,
+      [candidate.id]: entry,
+    });
+  });
+
+  return getAdminPublicShowcaseForCandidate(candidate.id);
+}
+
 function hasViewerVoted(
   hashes: string[],
   identity: PublicVisitorIdentity | null,
@@ -404,39 +831,49 @@ function hasViewerVoted(
   return false;
 }
 
-async function buildPublicItemFromRow(params: {
+async function buildPublicItemForEntry(params: {
   entry: PublishedCandidateVideoEntry;
-  row: Awaited<ReturnType<typeof fetchAllSubmissionsWithRelations>>[number];
+  registration: Awaited<
+    ReturnType<typeof fetchAllRegistrationsAndPhases>
+  >['registrations'][number];
+  phase:
+    | Awaited<ReturnType<typeof fetchAllRegistrationsAndPhases>>['phases'][number]
+    | undefined;
+  submissionRow:
+    | Awaited<ReturnType<typeof fetchAllSubmissionsWithRelations>>[number]
+    | undefined;
   engagement: CandidateEngagementRecord;
   identity: PublicVisitorIdentity | null;
 }): Promise<PublicCandidateVideoItem | null> {
-  const { entry, row, engagement, identity } = params;
-  const { submission, registration, phase } = row;
-  const bundle = extractSubmissionBundle(submission);
+  const { entry, registration, phase, submissionRow, engagement, identity } = params;
+  const bundle = submissionRow ? extractSubmissionBundle(submissionRow.submission) : null;
+
+  const rawVideo1 = entry.publicVideo1 ?? bundle?.video1 ?? null;
+  const rawVideo2 = entry.publicVideo2 ?? bundle?.video2 ?? null;
 
   const [stream1, stream2] = await Promise.all([
-    createPublicVideoStreamUrl(bundle.video1),
-    createPublicVideoStreamUrl(bundle.video2),
+    createPublicVideoStreamUrl(rawVideo1),
+    createPublicVideoStreamUrl(rawVideo2),
   ]);
 
   const video1: PublicVideoSlotPlayable | null =
-    bundle.video1 && stream1
+    rawVideo1 && stream1
       ? {
           slot: 1,
           title: 'Vidéo 1 — Épreuve 1',
-          mimeType: bundle.video1.mimeType,
-          sizeBytes: bundle.video1.sizeBytes,
+          mimeType: rawVideo1.mimeType,
+          sizeBytes: rawVideo1.sizeBytes,
           streamUrl: stream1,
         }
       : null;
 
   const video2: PublicVideoSlotPlayable | null =
-    bundle.video2 && stream2
+    rawVideo2 && stream2
       ? {
           slot: 2,
           title: 'Vidéo 2 — Épreuve 2',
-          mimeType: bundle.video2.mimeType,
-          sizeBytes: bundle.video2.sizeBytes,
+          mimeType: rawVideo2.mimeType,
+          sizeBytes: rawVideo2.sizeBytes,
           streamUrl: stream2,
         }
       : null;
@@ -449,16 +886,16 @@ async function buildPublicItemFromRow(params: {
 
   return {
     registrationId: registration.id,
-    submissionId: submission.id,
+    submissionId: submissionRow?.submission.id || entry.submissionId || null,
     referenceCode: registration.referenceCode,
     shortCode: entry.shortCode,
     shortPath: `/v/${entry.shortCode}`,
     candidateName: `${registration.firstName} ${registration.lastName}`,
     department: registration.department,
     studyLevel: registration.studyLevel,
-    phaseId: phase.id,
-    phaseNumber: String(phase.number).padStart(2, '0'),
-    phaseTitle: phase.title,
+    phaseId: phase?.id || entry.phaseId || 'phase-1',
+    phaseNumber: phase ? String(phase.number).padStart(2, '0') : '01',
+    phaseTitle: phase?.title || 'La Plume',
     publishedAt: entry.publishedAt,
     video1,
     video2,
@@ -481,37 +918,61 @@ export async function listPublicCandidateVideos(
   items: PublicCandidateVideoItem[];
   totalPublished: number;
 }> {
-  const [rawPublished, rawEngagement, allRows, progressions] = await Promise.all([
-    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
-      'publishedVideos',
-      {},
-    ),
-    readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
-      'videoEngagement',
-      {},
-    ),
-    fetchAllSubmissionsWithRelations(),
-    getCandidateProgressionsMap(),
-  ]);
+  const [rawPublished, rawEngagement, regAndPhases, allRows, progressions] =
+    await Promise.all([
+      readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+        'publishedVideos',
+        {},
+      ),
+      readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+        'videoEngagement',
+        {},
+      ),
+      fetchAllRegistrationsAndPhases(),
+      fetchAllSubmissionsWithRelations().catch(() => []),
+      getCandidateProgressionsMap(),
+    ]);
 
   const publishedMap = normalizePublishedVideosMap(rawPublished);
   const engagementMap = normalizeEngagementMap(rawEngagement);
+  const regById = new Map(regAndPhases.registrations.map((r) => [r.id, r]));
+  const phaseById = new Map(regAndPhases.phases.map((p) => [p.id, p]));
   const rowBySubmissionId = new Map(allRows.map((r) => [r.submission.id, r]));
 
   const activeEntries = Object.values(publishedMap).filter((entry) => {
     if (!entry.published) return false;
     if (progressions[entry.registrationId]?.decision === 'eliminated') return false;
-    return rowBySubmissionId.has(entry.submissionId);
+    if (!regById.has(entry.registrationId)) return false;
+    const hasPublicVideos = Boolean(entry.publicVideo1 || entry.publicVideo2);
+    const hasSubmissionRow = Boolean(
+      entry.submissionId && rowBySubmissionId.has(entry.submissionId),
+    );
+    return hasPublicVideos || hasSubmissionRow;
   });
 
   const built = (
     await Promise.all(
       activeEntries.map((entry) => {
-        const row = rowBySubmissionId.get(entry.submissionId)!;
+        const registration = regById.get(entry.registrationId)!;
+        const submissionRow = entry.submissionId
+          ? rowBySubmissionId.get(entry.submissionId)
+          : undefined;
+        const phase =
+          phaseById.get(entry.phaseId) ||
+          submissionRow?.phase ||
+          phaseById.get(progressions[entry.registrationId]?.currentPhaseId || 'phase-1') ||
+          regAndPhases.phases[0];
         const engagement =
           engagementMap[entry.registrationId] ||
           normalizeEngagementRecord(entry.registrationId, null);
-        return buildPublicItemFromRow({ entry, row, engagement, identity });
+        return buildPublicItemForEntry({
+          entry,
+          registration,
+          phase,
+          submissionRow,
+          engagement,
+          identity,
+        });
       }),
     )
   ).filter((item): item is PublicCandidateVideoItem => Boolean(item));
@@ -568,30 +1029,39 @@ export async function getPublicCandidateVideoByCode(
     throw new PublicVideoHttpError(400, 'Code candidat manquant.');
   }
 
-  const [rawPublished, rawEngagement, allRows, progressions] = await Promise.all([
-    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
-      'publishedVideos',
-      {},
-    ),
-    readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
-      'videoEngagement',
-      {},
-    ),
-    fetchAllSubmissionsWithRelations(),
-    getCandidateProgressionsMap(),
-  ]);
+  const [rawPublished, rawEngagement, regAndPhases, allRows, progressions] =
+    await Promise.all([
+      readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+        'publishedVideos',
+        {},
+      ),
+      readSiteSettingValue<Record<string, CandidateEngagementRecord>>(
+        'videoEngagement',
+        {},
+      ),
+      fetchAllRegistrationsAndPhases(),
+      fetchAllSubmissionsWithRelations().catch(() => []),
+      getCandidateProgressionsMap(),
+    ]);
 
   const publishedMap = normalizePublishedVideosMap(rawPublished);
   const engagementMap = normalizeEngagementMap(rawEngagement);
+  const regById = new Map(regAndPhases.registrations.map((r) => [r.id, r]));
+  const phaseById = new Map(regAndPhases.phases.map((p) => [p.id, p]));
   const rowBySubmissionId = new Map(allRows.map((r) => [r.submission.id, r]));
 
   const matchEntry = Object.values(publishedMap).find((entry) => {
     if (!entry.published) return false;
     if (progressions[entry.registrationId]?.decision === 'eliminated') return false;
-    const row = rowBySubmissionId.get(entry.submissionId);
-    if (!row) return false;
+    const reg = regById.get(entry.registrationId);
+    if (!reg) return false;
+    const hasPublicVideos = Boolean(entry.publicVideo1 || entry.publicVideo2);
+    const hasSubmissionRow = Boolean(
+      entry.submissionId && rowBySubmissionId.has(entry.submissionId),
+    );
+    if (!hasPublicVideos && !hasSubmissionRow) return false;
     const shortMatch = entry.shortCode.toLowerCase() === cleanCode;
-    const refMatch = row.registration.referenceCode.toLowerCase() === cleanCode;
+    const refMatch = reg.referenceCode.toLowerCase() === cleanCode;
     return shortMatch || refMatch;
   });
 
@@ -602,14 +1072,24 @@ export async function getPublicCandidateVideoByCode(
     );
   }
 
-  const row = rowBySubmissionId.get(matchEntry.submissionId)!;
+  const registration = regById.get(matchEntry.registrationId)!;
+  const submissionRow = matchEntry.submissionId
+    ? rowBySubmissionId.get(matchEntry.submissionId)
+    : undefined;
+  const phase =
+    phaseById.get(matchEntry.phaseId) ||
+    submissionRow?.phase ||
+    phaseById.get(progressions[matchEntry.registrationId]?.currentPhaseId || 'phase-1') ||
+    regAndPhases.phases[0];
   const engagement =
     engagementMap[matchEntry.registrationId] ||
     normalizeEngagementRecord(matchEntry.registrationId, null);
 
-  const built = await buildPublicItemFromRow({
+  const built = await buildPublicItemForEntry({
     entry: matchEntry,
-    row,
+    registration,
+    phase,
+    submissionRow,
     engagement,
     identity,
   });

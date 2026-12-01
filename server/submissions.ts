@@ -47,6 +47,7 @@ import {
   isPgFallbackEligibleError,
   listAdminSubmissionsViaSupabaseRest,
   listPhasesViaSupabaseRest,
+  listRegistrationsViaSupabaseRest,
   markPreferSupabaseRest,
   normalizeCandidateRefCode,
   shouldUseSupabaseRestFallback,
@@ -938,7 +939,9 @@ export async function handleLocalFileUpload(
   };
 }
 
-async function deleteStoredFileIfExists(storagePath: string | null | undefined): Promise<void> {
+export async function deleteStoredFileIfExists(
+  storagePath: string | null | undefined,
+): Promise<void> {
   if (!storagePath) return;
   if (isSupabaseAdminConfigured()) {
     await getSupabaseAdmin()
@@ -1348,15 +1351,31 @@ export async function listAdminSubmissions(filters?: {
 
   let totalBytes = 0;
   let fileCount = 0;
+  const countedPaths = new Set<string>();
 
   for (const { submission } of allRows) {
     const bundle = extractSubmissionBundle(submission);
-    if (bundle.video1) {
+    if (bundle.video1 && bundle.video1.storagePath && !countedPaths.has(bundle.video1.storagePath)) {
+      countedPaths.add(bundle.video1.storagePath);
       totalBytes += bundle.video1.sizeBytes;
       fileCount += 1;
     }
-    if (bundle.video2) {
+    if (bundle.video2 && bundle.video2.storagePath && !countedPaths.has(bundle.video2.storagePath)) {
+      countedPaths.add(bundle.video2.storagePath);
       totalBytes += bundle.video2.sizeBytes;
+      fileCount += 1;
+    }
+  }
+
+  for (const entry of Object.values(publishedMap || {})) {
+    if (entry?.publicVideo1?.storagePath && !countedPaths.has(entry.publicVideo1.storagePath)) {
+      countedPaths.add(entry.publicVideo1.storagePath);
+      totalBytes += Number(entry.publicVideo1.sizeBytes || 0);
+      fileCount += 1;
+    }
+    if (entry?.publicVideo2?.storagePath && !countedPaths.has(entry.publicVideo2.storagePath)) {
+      countedPaths.add(entry.publicVideo2.storagePath);
+      totalBytes += Number(entry.publicVideo2.sizeBytes || 0);
       fileCount += 1;
     }
   }
@@ -1455,7 +1474,7 @@ export async function listAdminSubmissions(filters?: {
   };
 }
 
-async function resolveVideoSlotAccess(
+export async function resolveVideoSlotAccess(
   slot: VideoSlotSubmission | null | undefined,
 ): Promise<AdminVideoSlotAccess | null> {
   if (!slot || !slot.storagePath) return null;
@@ -1977,18 +1996,24 @@ export async function deleteAllStoredFilesForCandidate(
   registrationId: string,
 ): Promise<void> {
   await assertDatabaseReady().catch(() => {});
-  const rows = await withDbMode<DbSubmissionRowLike[]>({
-    pg: () =>
-      db
-        .select()
-        .from(submissionsTable)
-        .where(eq(submissionsTable.registrationId, registrationId)),
-    rest: () => getCandidateSubmissionsViaSupabaseRest(registrationId),
-    local: async () => {
-      const store = await readJsonStore();
-      return (store.submissions || []).filter((s) => s.registrationId === registrationId);
-    },
-  }).catch(() => []);
+  const [rows, publishedMap] = await Promise.all([
+    withDbMode<DbSubmissionRowLike[]>({
+      pg: () =>
+        db
+          .select()
+          .from(submissionsTable)
+          .where(eq(submissionsTable.registrationId, registrationId)),
+      rest: () => getCandidateSubmissionsViaSupabaseRest(registrationId),
+      local: async () => {
+        const store = await readJsonStore();
+        return (store.submissions || []).filter((s) => s.registrationId === registrationId);
+      },
+    }).catch(() => []),
+    readSiteSettingValue<Record<string, PublishedCandidateVideoEntry>>(
+      'publishedVideos',
+      {},
+    ).catch(() => ({}) as Record<string, PublishedCandidateVideoEntry>),
+  ]);
 
   const paths = new Set<string>();
   for (const row of rows) {
@@ -1997,6 +2022,10 @@ export async function deleteAllStoredFilesForCandidate(
     if (bundle.video1?.storagePath) paths.add(bundle.video1.storagePath);
     if (bundle.video2?.storagePath) paths.add(bundle.video2.storagePath);
   }
+
+  const pubEntry = publishedMap?.[registrationId];
+  if (pubEntry?.publicVideo1?.storagePath) paths.add(pubEntry.publicVideo1.storagePath);
+  if (pubEntry?.publicVideo2?.storagePath) paths.add(pubEntry.publicVideo2.storagePath);
 
   for (const p of paths) {
     await deleteStoredFileIfExists(p);
@@ -2033,13 +2062,45 @@ export async function getRegistrationByIdForAdmin(
   });
 }
 
-export async function initAdminVideoUpload(input: {
-  registrationId: string;
-  phaseId: string;
-  videoSlot: 1 | 2;
-  fileName: string;
-  mimeType?: string;
-  sizeBytes: number;
+export async function fetchAllRegistrationsAndPhases(): Promise<{
+  registrations: DbRegistrationRowLike[];
+  phases: DbPhaseRowLike[];
+}> {
+  await assertDatabaseReady();
+  return withDbMode<{
+    registrations: DbRegistrationRowLike[];
+    phases: DbPhaseRowLike[];
+  }>({
+    pg: async () => {
+      const [registrations, phases] = await Promise.all([
+        db.select().from(registrationsTable).orderBy(desc(registrationsTable.createdAt)),
+        db.select().from(phasesTable).orderBy(asc(phasesTable.sortOrder)),
+      ]);
+      return { registrations, phases };
+    },
+    rest: async () => {
+      const [registrations, phases] = await Promise.all([
+        listRegistrationsViaSupabaseRest(),
+        listPhasesViaSupabaseRest(),
+      ]);
+      return { registrations, phases };
+    },
+    local: async () => {
+      const store = await readJsonStore();
+      return {
+        registrations: store.registrations.map((r) => ({
+          ...r,
+          readingExperience: r.readingExperience || '',
+        })),
+        phases: store.phases.map((p, idx) => toDbPhaseLikeFromLocal(p, idx)),
+      };
+    },
+  });
+}
+
+export async function prepareAdminVideoStorageUpload(params: {
+  storagePath: string;
+  mimeType: string;
 }): Promise<{
   uploadMode: SubmissionUploadMode;
   storagePath: string;
@@ -2048,49 +2109,12 @@ export async function initAdminVideoUpload(input: {
   normalizedMimeType: string;
   maxBytes: number;
 }> {
-  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
-  if (!candidate) {
-    throw new SubmissionHttpError(404, 'Candidat inscrit introuvable.');
-  }
-
-  const phase = await getPhaseForSubmission(input.phaseId);
-  if (!phase) {
-    throw new SubmissionHttpError(404, 'Phase du concours introuvable.');
-  }
-
-  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
-  const rawFileName = (input.fileName || '').trim();
-  const sizeBytes = Number(input.sizeBytes);
-  if (!rawFileName) {
-    throw new SubmissionHttpError(400, 'Le nom du fichier vidéo est obligatoire.');
-  }
-  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
-    throw new SubmissionHttpError(400, 'Ce fichier semble vide (0 octet).');
-  }
-  if (sizeBytes > MAX_UPLOAD_BYTES) {
-    throw new SubmissionHttpError(
-      400,
-      'Cette vidéo dépasse la limite autorisée de 100 Mo. Compressez-la avant de l’importer.',
-    );
-  }
-
-  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
-  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
-    throw new SubmissionHttpError(
-      400,
-      'Format non autorisé. Importez une vidéo MP4, MOV ou WebM (max 100 Mo).',
-    );
-  }
-
-  const cleanName = sanitizeFileName(rawFileName);
-  const storagePath = `${candidate.referenceCode}/${phase.id}/video-${vSlot}-${Date.now()}-${cleanName}`;
-
   if (isSupabaseAdminConfigured()) {
     await ensureSubmissionsBucket();
     const admin = getSupabaseAdmin();
     const { data, error } = await admin.storage
       .from(SUBMISSIONS_BUCKET)
-      .createSignedUploadUrl(storagePath, { upsert: false });
+      .createSignedUploadUrl(params.storagePath, { upsert: false });
 
     if (error || !data?.token || !data?.signedUrl) {
       throw new SubmissionHttpError(
@@ -2101,84 +2125,43 @@ export async function initAdminVideoUpload(input: {
 
     return {
       uploadMode: 'supabase_signed',
-      storagePath: data.path || storagePath,
+      storagePath: data.path || params.storagePath,
       token: data.token,
       signedUrl: data.signedUrl,
-      normalizedMimeType: normalizedMime,
+      normalizedMimeType: params.mimeType,
       maxBytes: MAX_UPLOAD_BYTES,
     };
   }
 
   const uploadToken = signTokenPayload({
     purpose: 'local-upload',
-    storagePath,
-    mimeType: normalizedMime,
+    storagePath: params.storagePath,
+    mimeType: params.mimeType,
     maxSize: MAX_UPLOAD_BYTES,
     exp: Date.now() + 20 * 60 * 1000,
   });
 
   return {
     uploadMode: 'local_server',
-    storagePath,
+    storagePath: params.storagePath,
     token: uploadToken,
     signedUrl: '/api/submissions/local-upload',
-    normalizedMimeType: normalizedMime,
+    normalizedMimeType: params.mimeType,
     maxBytes: MAX_UPLOAD_BYTES,
   };
 }
 
-export async function completeAdminVideoUpload(input: {
-  registrationId: string;
-  phaseId: string;
-  videoSlot: 1 | 2;
+export async function verifyUploadedVideoInStorage(params: {
+  folder: string;
+  objectName: string;
   storagePath: string;
-  fileName?: string;
-  mimeType?: string;
-  sizeBytes?: number;
-}): Promise<{
-  submissionId: string;
-  access: AdminSubmissionAccess;
-}> {
-  const candidate = await getRegistrationByIdForAdmin(input.registrationId);
-  if (!candidate) {
-    throw new SubmissionHttpError(404, 'Candidat inscrit introuvable.');
-  }
-
-  const phase = await getPhaseForSubmission(input.phaseId);
-  if (!phase) {
-    throw new SubmissionHttpError(404, 'Phase du concours introuvable.');
-  }
-
-  const vSlot: 1 | 2 = input.videoSlot === 2 ? 2 : 1;
-  const storagePath = (input.storagePath || '').trim();
-  const expectedPrefix = `${candidate.referenceCode}/${phase.id}/`;
-  if (
-    !storagePath ||
-    !storagePath.startsWith(expectedPrefix) ||
-    storagePath.includes('..') ||
-    storagePath.slice(expectedPrefix.length).includes('/')
-  ) {
-    throw new SubmissionHttpError(400, 'Chemin de stockage invalide pour ce candidat.');
-  }
-
-  const rawFileName =
-    (input.fileName || '').trim() || storagePath.slice(expectedPrefix.length);
-  const normalizedMime = normalizeSubmissionMimeType(rawFileName, input.mimeType);
-  if (!normalizedMime || !isVideoMimeType(normalizedMime)) {
-    throw new SubmissionHttpError(
-      400,
-      'Format de vidéo non autorisé (MP4, MOV ou WebM requis).',
-    );
-  }
-
-  let storedSize = 0;
+  fallbackSizeBytes?: number;
+}): Promise<number> {
   if (isSupabaseAdminConfigured()) {
-    const objectName = storagePath.slice(expectedPrefix.length);
-    const folder = `${candidate.referenceCode}/${phase.id}`;
     const admin = getSupabaseAdmin();
     const { data: listed, error: listErr } = await admin.storage
       .from(SUBMISSIONS_BUCKET)
-      .list(folder, { limit: 100, search: objectName });
+      .list(params.folder, { limit: 100, search: params.objectName });
 
     if (listErr) {
       throw new SubmissionHttpError(
@@ -2187,7 +2170,7 @@ export async function completeAdminVideoUpload(input: {
       );
     }
 
-    const matchedObject = (listed || []).find((item) => item.name === objectName);
+    const matchedObject = (listed || []).find((item) => item.name === params.objectName);
     if (!matchedObject) {
       throw new SubmissionHttpError(
         400,
@@ -2195,85 +2178,40 @@ export async function completeAdminVideoUpload(input: {
       );
     }
 
-    storedSize = Number(
-      (matchedObject.metadata as { size?: number } | null)?.size ?? input.sizeBytes ?? 0,
+    const storedSize = Number(
+      (matchedObject.metadata as { size?: number } | null)?.size ??
+        params.fallbackSizeBytes ??
+        0,
     );
     if (!Number.isFinite(storedSize) || storedSize <= 0 || storedSize > MAX_UPLOAD_BYTES) {
-      await admin.storage.from(SUBMISSIONS_BUCKET).remove([storagePath]).catch(() => {});
+      await admin.storage.from(SUBMISSIONS_BUCKET).remove([params.storagePath]).catch(() => {});
       throw new SubmissionHttpError(
         400,
         'La taille de la vidéo importée est invalide ou dépasse 100 Mo.',
       );
     }
-  } else {
-    const diskPath = resolveSafeUploadDiskPath(storagePath);
-    let stat;
-    try {
-      stat = await fs.stat(diskPath);
-    } catch {
-      throw new SubmissionHttpError(
-        400,
-        'La vidéo n’a pas encore été reçue par le serveur. Relancez l’import.',
-      );
-    }
-    storedSize = stat.size;
-    if (!Number.isFinite(storedSize) || storedSize <= 0 || storedSize > MAX_UPLOAD_BYTES) {
-      await fs.unlink(diskPath).catch(() => {});
-      throw new SubmissionHttpError(
-        400,
-        'La taille de la vidéo importée est invalide ou dépasse 100 Mo.',
-      );
-    }
+    return storedSize;
   }
 
-  const previous = await getExistingSubmissionForCandidatePhase(candidate.id, phase.id);
-  const prevBundle = previous ? extractSubmissionBundle(previous) : null;
-
-  const safeDisplayName = rawFileName.slice(0, 180);
-  const nowIso = new Date().toISOString();
-  const newVideoSlot: VideoSlotSubmission = {
-    storagePath,
-    fileName: safeDisplayName,
-    mimeType: normalizedMime,
-    sizeBytes: storedSize,
-    status: 'validated',
-    note:
-      vSlot === 1
-        ? prevBundle?.video1?.note || ''
-        : prevBundle?.video2?.note || '',
-    uploadedAt: nowIso,
-  };
-
-  const nextBundle: DualTextSubmissionPayload = {
-    __ucaepDualText: 1,
-    text1: prevBundle?.text1 || '',
-    text2: prevBundle?.text2 || '',
-    text1Status: prevBundle?.text1Status || 'received',
-    text2Status: prevBundle?.text2Status || 'received',
-    text1Note: prevBundle?.text1Note || '',
-    text2Note: prevBundle?.text2Note || '',
-    video1: vSlot === 1 ? newVideoSlot : prevBundle?.video1 || null,
-    video2: vSlot === 2 ? newVideoSlot : prevBundle?.video2 || null,
-  };
-
-  const savedRow = await persistSubmissionBundleRow({
-    previous,
-    registrationId: candidate.id,
-    phaseId: phase.id,
-    bundle: nextBundle,
-  });
-
-  const oldSlotPath =
-    vSlot === 1 ? prevBundle?.video1?.storagePath : prevBundle?.video2?.storagePath;
-  if (oldSlotPath && oldSlotPath !== storagePath) {
-    await deleteStoredFileIfExists(oldSlotPath);
+  const diskPath = resolveSafeUploadDiskPath(params.storagePath);
+  let stat;
+  try {
+    stat = await fs.stat(diskPath);
+  } catch {
+    throw new SubmissionHttpError(
+      400,
+      'La vidéo n’a pas encore été reçue par le serveur. Relancez l’import.',
+    );
   }
-
-  const access = await getAdminSubmissionAccess(savedRow.id);
-  return {
-    submissionId: savedRow.id,
-    access,
-  };
+  const storedSize = stat.size;
+  if (!Number.isFinite(storedSize) || storedSize <= 0 || storedSize > MAX_UPLOAD_BYTES) {
+    await fs.unlink(diskPath).catch(() => {});
+    throw new SubmissionHttpError(
+      400,
+      'La taille de la vidéo importée est invalide ou dépasse 100 Mo.',
+    );
+  }
+  return storedSize;
 }
 
 export function isSubmissionHttpError(err: unknown): err is SubmissionHttpError {

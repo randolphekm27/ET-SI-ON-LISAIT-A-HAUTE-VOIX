@@ -26,7 +26,6 @@ import {
   normalizeSiteDisplayConfig,
 } from './store.ts';
 import {
-  completeAdminVideoUpload,
   completeCandidateSubmission,
   deleteAllStoredFilesForCandidate,
   enforceSubmissionRateLimit,
@@ -34,7 +33,6 @@ import {
   getCandidateSubmissionStatus,
   getSubmissionsPublicConfig,
   handleLocalFileUpload,
-  initAdminVideoUpload,
   initCandidateSubmission,
   isSubmissionHttpError,
   listAdminSubmissions,
@@ -45,16 +43,22 @@ import {
 } from './submissions.ts';
 import {
   addPublicComment,
+  completeAdminPublicVideoUpload,
+  deleteAdminPublicVideoSlot,
   deletePublicCommentAdmin,
   enforcePublicEngagementRateLimit,
+  getAdminPublicShowcaseForCandidate,
   getAdminVideoEngagementDetails,
   getPublicCandidateVideoByCode,
+  initAdminPublicVideoUpload,
   isPublicVideoHttpError,
+  listAdminPublicShowcaseSummaries,
   listPublicCandidateVideos,
   recordPublicHeart,
   recordPublicReaction,
   resolvePublicVisitorIdentity,
   setAdminSubmissionPublication,
+  setCandidatePublicPublication,
   unpublishCandidateByRegistrationId,
 } from './public-videos.ts';
 import type {
@@ -1105,76 +1109,6 @@ export function registerApiRoutes(app: express.Express) {
     }
   });
 
-  app.post(
-    '/api/admin/submissions/video-init',
-    requireAdmin,
-    async (req, res) => {
-      try {
-        const body = (req.body || {}) as {
-          registrationId?: string;
-          phaseId?: string;
-          videoSlot?: number;
-          fileName?: string;
-          mimeType?: string;
-          sizeBytes?: number;
-        };
-        const result = await initAdminVideoUpload({
-          registrationId: typeof body.registrationId === 'string' ? body.registrationId : '',
-          phaseId: typeof body.phaseId === 'string' && body.phaseId.trim() ? body.phaseId : 'phase-1',
-          videoSlot: body.videoSlot === 2 ? 2 : 1,
-          fileName: typeof body.fileName === 'string' ? body.fileName : '',
-          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
-          sizeBytes: Number(body.sizeBytes || 0),
-        });
-        res.json(result);
-      } catch (error) {
-        if (isSubmissionHttpError(error)) {
-          res.status(error.statusCode).json({ error: error.message });
-          return;
-        }
-        res.status(500).json({
-          error: "Impossible de préparer l'import vidéo pour ce candidat.",
-        });
-      }
-    },
-  );
-
-  app.post(
-    '/api/admin/submissions/video-complete',
-    requireAdmin,
-    async (req, res) => {
-      try {
-        const body = (req.body || {}) as {
-          registrationId?: string;
-          phaseId?: string;
-          videoSlot?: number;
-          storagePath?: string;
-          fileName?: string;
-          mimeType?: string;
-          sizeBytes?: number;
-        };
-        const result = await completeAdminVideoUpload({
-          registrationId: typeof body.registrationId === 'string' ? body.registrationId : '',
-          phaseId: typeof body.phaseId === 'string' && body.phaseId.trim() ? body.phaseId : 'phase-1',
-          videoSlot: body.videoSlot === 2 ? 2 : 1,
-          storagePath: typeof body.storagePath === 'string' ? body.storagePath : '',
-          fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
-          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
-          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
-        });
-        res.json({ ok: true, ...result });
-      } catch (error) {
-        if (isSubmissionHttpError(error)) {
-          res.status(error.statusCode).json({ error: error.message });
-          return;
-        }
-        res.status(500).json({
-          error: "Impossible d'enregistrer la vidéo importée.",
-        });
-      }
-    },
-  );
-
   app.delete(
     '/api/admin/submissions/:id/video/:slot',
     requireAdmin,
@@ -1202,7 +1136,166 @@ export function registerApiRoutes(app: express.Express) {
     },
   );
 
-  // Organizer CMS: Publish or Unpublish Candidate Videos to Public Showcase & Moderate Comments
+  // Organizer CMS: Standalone Public Showcase Video Upload & Publication (preserves original candidate submissions)
+  app.get(
+    '/api/admin/public-videos/showcase',
+    requireAdmin,
+    async (_req, res) => {
+      try {
+        const summary = await listAdminPublicShowcaseSummaries();
+        res.json(summary);
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: 'Impossible de charger les vidéos publiques des candidats.',
+        });
+      }
+    },
+  );
+
+  app.get(
+    '/api/admin/public-videos/showcase/:registrationId',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const showcase = await getAdminPublicShowcaseForCandidate(
+          String(req.params.registrationId),
+        );
+        res.json({ showcase });
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: 'Impossible de charger la fiche vidéo publique de ce candidat.',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/public-videos/upload-init',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const body = (req.body || {}) as {
+          registrationId?: string;
+          videoSlot?: number;
+          fileName?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+        };
+        const result = await initAdminPublicVideoUpload({
+          registrationId:
+            typeof body.registrationId === 'string' ? body.registrationId : '',
+          videoSlot: body.videoSlot === 2 ? 2 : 1,
+          fileName: typeof body.fileName === 'string' ? body.fileName : '',
+          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+          sizeBytes: Number(body.sizeBytes || 0),
+        });
+        res.json(result);
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: "Impossible de préparer l'import vidéo pour ce candidat.",
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/admin/public-videos/upload-complete',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const body = (req.body || {}) as {
+          registrationId?: string;
+          videoSlot?: number;
+          storagePath?: string;
+          fileName?: string;
+          mimeType?: string;
+          sizeBytes?: number;
+        };
+        const showcase = await completeAdminPublicVideoUpload({
+          registrationId:
+            typeof body.registrationId === 'string' ? body.registrationId : '',
+          videoSlot: body.videoSlot === 2 ? 2 : 1,
+          storagePath: typeof body.storagePath === 'string' ? body.storagePath : '',
+          fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+          mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
+        });
+        res.json({ ok: true, showcase });
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: "Impossible d'enregistrer la vidéo importée.",
+        });
+      }
+    },
+  );
+
+  app.patch(
+    '/api/admin/public-videos/showcase/:registrationId',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const published = Boolean((req.body as { published?: unknown })?.published);
+        const showcase = await setCandidatePublicPublication({
+          registrationId: String(req.params.registrationId),
+          published,
+        });
+        res.json({ ok: true, showcase });
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: 'Impossible de modifier la mise en ligne pour ce candidat.',
+        });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/admin/public-videos/showcase/:registrationId/video/:slot',
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const slotNum = Number(req.params.slot);
+        if (slotNum !== 1 && slotNum !== 2) {
+          res.status(400).json({ error: 'Emplacement vidéo invalide (1 ou 2 requis).' });
+          return;
+        }
+        const showcase = await deleteAdminPublicVideoSlot(
+          String(req.params.registrationId),
+          slotNum as 1 | 2,
+        );
+        res.json({ ok: true, showcase });
+      } catch (error) {
+        if (isPublicVideoHttpError(error) || isSubmissionHttpError(error)) {
+          res.status(error.statusCode).json({ error: error.message });
+          return;
+        }
+        res.status(500).json({
+          error: 'Impossible de retirer cette vidéo publique.',
+        });
+      }
+    },
+  );
+
+  // Organizer CMS: Publish or Unpublish Candidate Videos from Dépôts & Moderate Comments
   app.patch(
     '/api/admin/public-videos/:submissionId',
     requireAdmin,

@@ -297,12 +297,14 @@ export type PublicReactionKind =
 
 export interface PublishedCandidateVideoEntry {
   registrationId: string;
-  submissionId: string;
+  submissionId?: string | null;
   phaseId: string;
   shortCode: string;
   published: boolean;
   publishedAt: string;
   updatedAt: string;
+  publicVideo1?: VideoSlotSubmission | null;
+  publicVideo2?: VideoSlotSubmission | null;
 }
 
 export interface PublicEncouragementComment {
@@ -332,7 +334,7 @@ export interface PublicVideoSlotPlayable {
 
 export interface PublicCandidateVideoItem {
   registrationId: string;
-  submissionId: string;
+  submissionId: string | null;
   referenceCode: string;
   shortCode: string;
   shortPath: string;
@@ -350,6 +352,23 @@ export interface PublicCandidateVideoItem {
   comments: PublicEncouragementComment[];
   viewerHasHearted: boolean;
   viewerReactions: PublicReactionKind[];
+}
+
+export interface AdminPublicShowcaseItem {
+  registrationId: string;
+  referenceCode: string;
+  candidateName: string;
+  department: string;
+  studyLevel: string;
+  phaseId: string;
+  shortCode: string | null;
+  published: boolean;
+  publishedAt: string | null;
+  publicVideo1: AdminVideoSlotAccess | null;
+  publicVideo2: AdminVideoSlotAccess | null;
+  heartsCount: number;
+  reactionsTotal: number;
+  commentsCount: number;
 }
 
 export interface CandidatePublicGalleryInfo {
